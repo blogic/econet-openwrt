@@ -27,3 +27,29 @@
 &pcie1 {
 	status = "disabled";
 };
+
+&ethernet {
+	reg = <0x1fb50000 0x8000>;
+
+	resets = <&scuclk EN751221_FE_RST>,
+		 <&scuclk EN751221_FE_QDMA1_RST>,
+		 <&scuclk EN751221_FE_QDMA2_RST>;
+	reset-names = "fe", "qdma0", "qdma1";
+};
+
+&switch0 {
+	status = "okay";
+};
+
+&fsw_phy1 {
+	status = "okay";
+};
+&fsw_phy2 {
+	status = "okay";
+};
+&fsw_phy3 {
+	status = "okay";
+};
+&fsw_phy4 {
+	status = "okay";
+};

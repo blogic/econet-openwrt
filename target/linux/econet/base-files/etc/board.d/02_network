@@ -7,6 +7,7 @@ econet_setup_interfaces()
 	local board="$1"
 
 	case "$board" in
+	chinamobile,gs3101|\
 	dasan,h660gm-a-airtel|\
 	dasan,h660gm-a-generic|\
 	econet,en7528-generic|\
