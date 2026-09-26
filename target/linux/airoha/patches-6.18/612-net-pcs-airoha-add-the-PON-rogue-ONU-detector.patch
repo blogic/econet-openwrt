@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 1 Oct 2026 12:00:00 +0200
+Subject: [PATCH] net: pcs: airoha: add the PON rogue ONU detector
+
+The PMA of the PON port times how long the optical module asserts its
+transmit signal detect. Past the threshold of XPON_SD_BEHAVIOR_SETTING_0
+it raises the rogue ONU interrupt (XPON_INT_STA_0 bit 0), on the line it
+shares with the PON PHY. A burst never lasts that long, so the detector
+sees a transmitter that emits outside its grants.
+
+Add two entry points for the PON PHY driver:
+airoha_pcs_pon_rogue_arm() clears the count and the status and unmasks
+the interrupt, or masks it again; airoha_pcs_pon_rogue_ack() reads the
+status from the PHY interrupt handler and clears the count and the
+status when the detector fired. The threshold stays at its reset value,
+as in the vendor driver.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -1135,6 +1135,54 @@ int airoha_pcs_pon_ana_clk_off(struct ph
+ }
+ EXPORT_SYMBOL_NS_GPL(airoha_pcs_pon_ana_clk_off, "AIROHA_PCS");
+ 
++/**
++ * airoha_pcs_pon_rogue_arm - arm or disarm the rogue ONU detector of the PMA
++ * @pcs: the PCS the PON PHY driver resolved from the pon_pcs node
++ * @on: arm when true
++ *
++ * The PMA times how long the optical module asserts its transmit signal
++ * detect. Past the threshold in XPON_SD_BEHAVIOR_SETTING_0, left at its
++ * reset value, it raises the rogue ONU interrupt, which shares the line of
++ * the PON PHY. Arming clears the count and the status first.
++ *
++ * Context: Any context.
++ * Return: 0, or a negative errno.
++ */
++int airoha_pcs_pon_rogue_arm(struct phylink_pcs *pcs, bool on)
++{
++	struct airoha_pcs_port *port = to_airoha_pcs_port(pcs);
++	struct airoha_pcs_priv *priv = port->priv;
++
++	if (priv->data->port_type != AIROHA_PCS_PON)
++		return -EINVAL;
++
++	return an7581_pcs_pon_rogue_arm(priv, on);
++}
++EXPORT_SYMBOL_NS_GPL(airoha_pcs_pon_rogue_arm, "AIROHA_PCS");
++
++/**
++ * airoha_pcs_pon_rogue_ack - take a report of the rogue ONU detector
++ * @pcs: the PCS the PON PHY driver resolved from the pon_pcs node
++ *
++ * For the interrupt handler of the PON PHY, whose line the detector
++ * shares.
++ *
++ * Context: Any context, hard interrupt included.
++ * Return: 1 when the detector fired, after its count and status are
++ * cleared; 0 when it did not; or a negative errno.
++ */
++int airoha_pcs_pon_rogue_ack(struct phylink_pcs *pcs)
++{
++	struct airoha_pcs_port *port = to_airoha_pcs_port(pcs);
++	struct airoha_pcs_priv *priv = port->priv;
++
++	if (priv->data->port_type != AIROHA_PCS_PON)
++		return -EINVAL;
++
++	return an7581_pcs_pon_rogue_ack(priv);
++}
++EXPORT_SYMBOL_NS_GPL(airoha_pcs_pon_rogue_ack, "AIROHA_PCS");
++
+ static const struct phylink_pcs_ops airoha_pcs_ops = {
+ 	.pcs_inband_caps = airoha_pcs_inband_caps,
+ 	.pcs_pre_config = airoha_pcs_pre_config,
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1352,6 +1352,10 @@
+ /* How the PMA reads the optical module's signal lines. Board specific. */
+ #define AIROHA_PCS_PMA_XPON_SETTING_0		0x270
+ #define AIROHA_PCS_PMA_XPON_SETTING_1		0x274
++#define AIROHA_PCS_PMA_XPON_INT_EN_0		0x280
++#define   AIROHA_PCS_PMA_TRANS_ROGUE_ONU_INT_EN	BIT(0)
++#define AIROHA_PCS_PMA_XPON_INT_STA_0		0x288
++#define   AIROHA_PCS_PMA_TRANS_ROGUE_ONU_INT	BIT(0)
+ #define AIROHA_PCS_PMA_RX_TORGS_DEBUG_11	0x290
+ #define   AIROHA_PCS_PMA_EYE_EB			GENMASK(14, 8)
+ #define   AIROHA_PCS_PMA_EYE_EU			GENMASK(6, 0)
+@@ -1495,6 +1499,8 @@
+ #define   AIROHA_PCS_PMA_RX_SIGDET_INT_EN	BIT(16)
+ #define AIROHA_PCS_PMA_XPON_INT_STA_3		0x47c
+ #define   AIROHA_PCS_PMA_RX_SIGDET_INT		BIT(16)
++#define AIROHA_PCS_PMA_XPON_SD_BEHAVIOR_SETTING_1 0x484
++#define   AIROHA_PCS_PMA_TRANS_ROGUE_ONU_CNT_CLR BIT(8)
+ #define AIROHA_PCS_PMA_RX_EXTRAL_CTRL		0x48c
+ /* 4ref_ck step:
+  * - 0x1 4ref_ck
+@@ -1775,6 +1781,8 @@ int an7581_pcs_pon_plug_seq(struct airoh
+ int an7581_pcs_pon_trim(struct airoha_pcs_priv *priv);
+ int an7581_pcs_pon_dig_clk_off(struct airoha_pcs_priv *priv);
+ int an7581_pcs_pon_ana_clk_off(struct airoha_pcs_priv *priv);
++int an7581_pcs_pon_rogue_arm(struct airoha_pcs_priv *priv, bool on);
++int an7581_pcs_pon_rogue_ack(struct airoha_pcs_priv *priv);
+ #else
+ static inline int an7581_pcs_alloc_regmap_fields(struct airoha_pcs_priv *priv)
+ {
+@@ -1846,6 +1854,17 @@ static inline int an7581_pcs_pon_ana_clk
+ {
+ 	return -EOPNOTSUPP;
+ }
++
++static inline int an7581_pcs_pon_rogue_arm(struct airoha_pcs_priv *priv,
++					   bool on)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int an7581_pcs_pon_rogue_ack(struct airoha_pcs_priv *priv)
++{
++	return -EOPNOTSUPP;
++}
+ #endif
+ 
+ #ifdef CONFIG_PCS_AIROHA_AN7583
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -3262,6 +3262,80 @@ int an7581_pcs_pon_ana_clk_off(struct ai
+ 	return 0;
+ }
+ 
++/**
++ * an7581_pcs_pon_rogue_clear() - clear the rogue ONU count and status
++ * @pcs_pma: the PMA regmap of the PON port
++ *
++ * Pulses the count clear, which takes a rising edge, then clears the
++ * write-one-to-clear status bit.
++ *
++ * Context: Any context; the MMIO regmap takes a spinlock.
++ */
++static void an7581_pcs_pon_rogue_clear(struct regmap *pcs_pma)
++{
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_XPON_SD_BEHAVIOR_SETTING_1,
++			AIROHA_PCS_PMA_TRANS_ROGUE_ONU_CNT_CLR);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_XPON_SD_BEHAVIOR_SETTING_1,
++			  AIROHA_PCS_PMA_TRANS_ROGUE_ONU_CNT_CLR);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_XPON_INT_STA_0,
++		     AIROHA_PCS_PMA_TRANS_ROGUE_ONU_INT);
++}
++
++/**
++ * an7581_pcs_pon_rogue_arm() - arm or disarm the rogue ONU detector
++ * @priv: the PCS
++ * @on: arm when true
++ *
++ * Arming clears the count and the status, then unmasks the interrupt.
++ * Disarming masks it, then clears both.
++ *
++ * Context: Any context; the MMIO regmap takes a spinlock.
++ * Return: 0.
++ */
++int an7581_pcs_pon_rogue_arm(struct airoha_pcs_priv *priv, bool on)
++{
++	struct regmap *pcs_pma = priv->pcs_pma[0];
++
++	if (on) {
++		an7581_pcs_pon_rogue_clear(pcs_pma);
++		regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_XPON_INT_EN_0,
++				AIROHA_PCS_PMA_TRANS_ROGUE_ONU_INT_EN);
++	} else {
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_XPON_INT_EN_0,
++				  AIROHA_PCS_PMA_TRANS_ROGUE_ONU_INT_EN);
++		an7581_pcs_pon_rogue_clear(pcs_pma);
++	}
++
++	return 0;
++}
++
++/**
++ * an7581_pcs_pon_rogue_ack() - take a report of the rogue ONU detector
++ * @priv: the PCS
++ *
++ * Context: Any context, hard interrupt included; the MMIO regmap takes a
++ * spinlock.
++ * Return: 1 when the detector fired, after its count and status are
++ * cleared; 0 when it did not; or the errno of the status read.
++ */
++int an7581_pcs_pon_rogue_ack(struct airoha_pcs_priv *priv)
++{
++	struct regmap *pcs_pma = priv->pcs_pma[0];
++	unsigned int sta;
++	int ret;
++
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_XPON_INT_STA_0, &sta);
++	if (ret)
++		return ret;
++
++	if (!(sta & AIROHA_PCS_PMA_TRANS_ROGUE_ONU_INT))
++		return 0;
++
++	an7581_pcs_pon_rogue_clear(pcs_pma);
++
++	return 1;
++}
++
+ int an7581_pcs_pon_trim(struct airoha_pcs_priv *priv)
+ {
+ 	return an7581_pcs_pon_step(priv, AIROHA_PCS_PON_STEP_PARAM_OPT);
+--- a/include/linux/pcs/pcs-airoha.h
++++ b/include/linux/pcs/pcs-airoha.h
+@@ -41,5 +41,7 @@ int airoha_pcs_pon_trim(struct phylink_p
+ /* Gate the serdes clocks, so the PHY can be taken through its own reset. */
+ int airoha_pcs_pon_dig_clk_off(struct phylink_pcs *pcs);
+ int airoha_pcs_pon_ana_clk_off(struct phylink_pcs *pcs);
++int airoha_pcs_pon_rogue_arm(struct phylink_pcs *pcs, bool on);
++int airoha_pcs_pon_rogue_ack(struct phylink_pcs *pcs);
+ 
+ #endif /* __LINUX_PCS_AIROHA_H */
