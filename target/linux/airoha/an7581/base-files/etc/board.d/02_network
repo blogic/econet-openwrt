@@ -29,6 +29,17 @@ an7581_setup_interfaces()
 		# Both copper ports are LAN; the upstream connection is PON.
 		ucidef_set_interface_lan "lan1 lan2"
 		;;
+	smartrg,sdg-8716v)
+		# No wan section: only omcid knows whether the service the OLT
+		# provisions is tagged, so it declares wan and wan6 to netifd
+		# as procd service data. lan1 is left out of the bridge, for
+		# the subscriber port of an SFU service.
+		ucidef_set_interface_lan "lan2 lan3 lan4"
+		# GDM2 carries the PON. It holds no address, but the QDMA the
+		# PON transmits and receives on only runs while it is up.
+		ucidef_set_interface "ponwan" device "pon_eth" proto "none" \
+			auto 1
+		;;
 	*)
 		echo "Unsupported hardware. Network interfaces not initialized"
 		;;

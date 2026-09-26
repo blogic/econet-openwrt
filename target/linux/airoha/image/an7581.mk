@@ -226,3 +226,15 @@ define Device/quantum_q1000k-ubi
   SOC := an7581
 endef
 TARGET_DEVICES += quantum_q1000k-ubi
+
+define Device/smartrg_sdg-8716v
+  DEVICE_VENDOR := Adtran
+  DEVICE_MODEL := SDG-8716v
+  DEVICE_DTS := an7581-smartrg-SDG-8716v
+  DEVICE_PACKAGES := an8901-firmware e2fsprogs f2fsck kmod-airoha-pon \
+	kmod-mt7992-firmware kmod-phy-realtek kmod-pon kmod-pon-optics-an8901 \
+	kmod-pon-phy-airoha mkf2fs omcid omcproxy pon-tool rtl8261c-firmware \
+	wpad-basic-mbedtls
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += smartrg_sdg-8716v
