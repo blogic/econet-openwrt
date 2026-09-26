@@ -3,7 +3,7 @@ SUBTARGET:=an7581
 BOARDNAME:=AN7581 / AN7566 / AN7551
 CPU_TYPE:=cortex-a53
 KERNELNAME:=Image dtbs
-FEATURES+=pwm audio
+FEATURES+=emmc pwm audio
 
 DEFAULT_PACKAGES += \
 	airoha-en7581-npu-firmware kmod-airoha-eth uboot-envtools
