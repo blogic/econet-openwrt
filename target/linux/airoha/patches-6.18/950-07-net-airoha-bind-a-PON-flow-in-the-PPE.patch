@@ -1,0 +1,762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 24 Sep 2026 12:00:00 +0200
+Subject: [PATCH] net: airoha: bind a PON flow in the PPE
+
+The PPE binds a flow by writing the egress port, the transmit channel and
+the queue of the egress device into the FOE entry.
+airoha_ppe_foe_entry_prepare() takes the egress device apart as one of
+this driver's ports, so a flow leaving a PON interface was refused with
+-EINVAL and no flow of the ONU was ever accelerated: every upstream and
+downstream byte crossed the CPU.
+
+The frames of a PON interface leave through the conduit, which is one of
+this driver's GDM ports, carrying the GEM port and the T-CONT channel
+net/pon resolved for them. Ask net/pon for the same values for a whole
+flow and write them into the entry: the PSE port of the conduit, which
+airoha_get_fe_port() maps as the transmit path does (GDM4 is PSE port 9,
+not 4); the conduit's port id as the source MAC index; the T-CONT
+channel as the FOE channel and as the next block queue; the GEM port in
+the L2 etype field. That is what airoha_dev_pon_xmit() puts in the
+descriptor of a frame the CPU sends, so an accelerated flow and a
+software one leave the ONU the same way.
+
+The etype field now means three things: a DSA port bitmap for a switch
+egress; the band and station id for a Wi-Fi egress; a GEM port for a PON
+egress. Nothing in the entry says which. The PSE port does not say it
+either, because an uplink flow of an ordinary GDM port takes the same
+one. An entry that names a GEM port is therefore remembered as one, on a
+list of its own.
+
+The 802.1p mapper of a PON interface selects the GEM port by the VLAN
+priority, so carry the priority of a pushed tag in the flow data. The
+queue comes from the GEM port rather than from the DSCP: the
+OMCI priority queue the port names decides where its frames are
+scheduled; an accelerated frame has to land where a software one would.
+It is not FLOW_ACTION_PRIORITY because a flow the forwarding engine
+takes over never reaches the filter that would carry it; the same number
+feeds the software path through skb->priority and the hardware path
+through this field, so the two cannot diverge. airoha_pon_data_queue()
+keeps the queue of a bound flow off the OMCI queue of channel 0, as it
+does for a frame the CPU sends.
+
+Asking net/pon rather than walking ndo_fill_forward_path is deliberate.
+DEV_PATH_MTK_WDMA is the same shape, a device that is not a real egress
+plus the metadata an offloader must stamp, but that path is walked from
+a frame. A PON interface answers from its mapper, keyed on the VLAN
+priority. The struct net_device_path_ctx does not carry it, so the walk
+cannot ask the question this needs answered.
+
+The software path of a PON interface may rewrite or drop the frames of a
+GEM port; a bound flow skips it. Upstream the mapper names the GEM port,
+so net/pon refuses that one flow. Downstream the flow arrives on a
+PON interface and leaves by a LAN port. Nothing in the rule says which
+GEM port carried it, so the interface answers for all of its ports.
+
+A bound entry also has to go when what it names does: a GEM port that is
+deleted, a mapper rule that changes, a link that returns with its
+T-CONTs bound to other channels. airoha_ppe_flow_flush_pon() walks that
+list and unbinds them, then reports them as unused so that the flowtable
+ages them out and the next packet offers them again. net/pon says when,
+through the flow_flush callback the conduit offers it.
+
+A flow that is resolved before a flush and committed after it is not on
+the list when the flush walks it; it would stay bound to what the flush
+meant to drop. So each flush advances a generation count under ppe_lock;
+the flow takes the count before it asks net/pon; the commit (now one
+ppe_lock section for the flow table and the PON list) refuses a PON flow
+resolved in an older generation. The flowtable offers it again.
+
+The conduit takes the flows of a PON network device through the
+flow_setup callback: net/pon binds the flow block of the PON interface
+and hands each flow to the conduit, which passes it to the PPE as it
+would pass a flow of its own flow block.
+
+A PON frame leaves the receive loop before the PPE check of the loop; a
+downstream frame is the only chance the PPE gets to learn a flow towards
+the LAN. So once net/pon hands the frame to a PON network device, the
+conduit repeats that check for it. A downstream flow also reaches the
+PPE through the flow block of a LAN port in the same flowtable, so
+without this check no such flow binds.
+
+The download of a flow with a VLAN tag stays in software. It is not
+proven that the PPE takes the tag off.
+
+The callback and the check come here with the refusal and the flush
+above, so that no flow of a PON network device is bound before they
+exist, in either direction.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -938,6 +938,33 @@ static enum pon_rx_result airoha_dev_pon
+ 	return pon_conduit_rx(netdev_from_priv(dev), skb, &info);
+ }
+ 
++/**
++ * airoha_dev_pon_ppe_check() - let the PPE learn a flow from a PON frame
++ * @eth:	the frame engine
++ * @skb:	the frame, already handed to its PON network device
++ * @desc:	the receive descriptor of the frame
++ *
++ * A downstream frame is the only chance the PPE gets to bind a flow towards
++ * the LAN: the engine punts one frame of an unbound flow and learns from
++ * whoever handles it. A PON frame leaves the receive loop early, so the check
++ * happens here instead.
++ *
++ * Context: NAPI context of the receive queue.
++ */
++static void airoha_dev_pon_ppe_check(struct airoha_eth *eth,
++				     struct sk_buff *skb,
++				     struct airoha_qdma_desc *desc)
++{
++	u32 msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
++
++	if (FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1) !=
++	    PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
++		return;
++
++	airoha_ppe_check_skb(&eth->ppe->dev, skb,
++			     FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1), false);
++}
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+@@ -1021,8 +1048,11 @@ static int airoha_qdma_rx_process(struct
+ 			res = airoha_dev_pon_rx(dev, q->skb, desc);
+ 			if (res != PON_RX_UNCLAIMED) {
+ 				done++;
+-				if (res == PON_RX_DELIVER)
++				if (res == PON_RX_DELIVER) {
++					airoha_dev_pon_ppe_check(eth, q->skb,
++								 desc);
+ 					napi_gro_receive(&q->napi, q->skb);
++				}
+ 				q->skb = NULL;
+ 				continue;
+ 			}
+@@ -3267,9 +3297,48 @@ static int airoha_dev_pon_setup_tc(struc
+ 	}
+ }
+ 
++static int airoha_dev_setup_tc_block_cb(enum tc_setup_type type,
++					void *type_data, void *cb_priv);
++
++/**
++ * airoha_dev_pon_flow_setup() - offload one flow of a PON network device
++ * @netdev:	the conduit, a GDM port network device
++ * @type:	what the flow block callback was given
++ * @type_data:	the flow rule
++ *
++ * The flow_setup callback of struct pon_conduit_ops. The flow goes to the
++ * PPE as a flow of the conduit's own flow block would.
++ *
++ * Context: Process context. Takes flow_offload_mutex for a flower rule.
++ * Return: what airoha_dev_setup_tc_block_cb() answered.
++ */
++static int airoha_dev_pon_flow_setup(struct net_device *netdev,
++				     enum tc_setup_type type, void *type_data)
++{
++	return airoha_dev_setup_tc_block_cb(type, type_data, netdev);
++}
++
++/**
++ * airoha_dev_pon_flow_flush() - drop the bound flows of a GEM port
++ * @netdev:	the conduit, a GDM port network device
++ * @gem:	the GEM port id, or PON_GEM_ANY for every GEM port
++ *
++ * The flow_flush callback of struct pon_conduit_ops.
++ *
++ * Context: Called with the PON instance lock held. Does not sleep.
++ */
++static void airoha_dev_pon_flow_flush(struct net_device *netdev, u16 gem)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	airoha_ppe_flow_flush_pon(dev->eth->ppe, gem);
++}
++
+ static const struct pon_conduit_ops airoha_dev_pon_conduit_ops = {
+ 	.xmit		= airoha_dev_pon_xmit,
+ 	.setup_tc	= airoha_dev_pon_setup_tc,
++	.flow_setup	= airoha_dev_pon_flow_setup,
++	.flow_flush	= airoha_dev_pon_flow_flush,
+ };
+ 
+ /**
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -355,6 +355,11 @@ struct airoha_foe_mac_info {
+ #define AIROHA_FOE_IB1_BIND_KEEPALIVE		BIT(15)
+ #define AIROHA_FOE_IB1_BIND_TIMESTAMP		GENMASK(14, 0)
+ 
++enum airoha_foe_vlan_tpid {
++	AIROHA_FOE_VLAN_TPID_8021Q = 1,
++	AIROHA_FOE_VLAN_TPID_8021AD = 2,
++};
++
+ #define AIROHA_FOE_IB2_DSCP			GENMASK(31, 24)
+ #define AIROHA_FOE_IB2_PORT_AG			GENMASK(23, 13)
+ #define AIROHA_FOE_IB2_PCP			BIT(12)
+@@ -512,6 +517,7 @@ struct airoha_flow_data {
+ 		struct {
+ 			u16 id;
+ 			__be16 proto;
++			u8 prio;
+ 		} hdr[2];
+ 		u8 num;
+ 	} vlan;
+@@ -537,11 +543,16 @@ struct airoha_flow_table_entry {
+ 	};
+ 
+ 	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
++	struct hlist_node pon_node;
+ 	u32 hash;
+ 
+ 	struct airoha_foe_stats64 stats;
+ 	enum airoha_flow_entry_type type;
+ 
++	bool pon;
++	bool flushed;
++	u16 pon_gem;
++
+ 	struct rhash_head node;
+ 	unsigned long cookie;
+ 
+@@ -647,6 +658,8 @@ struct airoha_ppe {
+ 	struct rhashtable l2_flows;
+ 
+ 	struct hlist_head *foe_flow;
++	struct hlist_head pon_flows;
++	u32 pon_flush_gen;
+ 	u16 *foe_check_time;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+@@ -798,6 +811,7 @@ int airoha_ppe_init(struct airoha_eth *e
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
++void airoha_ppe_flow_flush_pon(struct airoha_ppe *ppe, u16 gem);
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+ 						  u32 hash);
+ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/if_vlan.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+@@ -11,6 +12,7 @@
+ #include <linux/rhashtable.h>
+ #include <net/ipv6.h>
+ #include <net/pkt_cls.h>
++#include <net/pon.h>
+ #include <net/route.h>
+ 
+ #include "airoha_regs.h"
+@@ -334,6 +336,189 @@ static int airoha_get_dsa_port(struct ne
+ #endif
+ }
+ 
++/**
++ * struct airoha_pon_egress - where a flow leaving a PON interface goes
++ * @gem: the GEM port id, written into the L2 etype field of the FOE entry
++ * @channel: the QDMA transmit channel the GEM port's T-CONT is bound to;
++ *	there are more of those than there are QoS channels
++ * @queue: the queue within that channel that the OMCI priority queue of the
++ *	GEM port selects, not one derived from the DSCP, so that an
++ *	accelerated frame is scheduled where a software one would have been.
++ *	airoha_pon_data_queue() keeps it off the queue of the OMCI
++ * @port_id: the GDM port of the conduit, the source MAC index of the entry
++ * @pse_port: the PSE port of the conduit's GDM port
++ * @vlan_tpid: the TPID selector of the tag the frames leave with, enum
++ *	airoha_foe_vlan_tpid
++ * @vlan_tci: the TCI of that tag
++ * @valid: the egress is a PON interface and the fields above are set
++ */
++struct airoha_pon_egress {
++	u16 gem;
++	u8 channel;
++	u8 queue;
++	u8 port_id;
++	u8 pse_port;
++	u8 vlan_tpid;
++	u16 vlan_tci;
++	bool valid;
++};
++
++static int airoha_set_pon_tag(const struct pon_netdev_info *info,
++			      struct airoha_flow_data *data,
++			      struct airoha_pon_egress *pon)
++{
++	const struct pon_vlan_tag *tag = &info->tags[0];
++
++	data->vlan.num = info->num_tags;
++	if (!info->num_tags)
++		return 0;
++
++	if (info->num_tags > 1)
++		return -EOPNOTSUPP;
++
++	switch (tag->tpid) {
++	case ETH_P_8021Q:
++		pon->vlan_tpid = AIROHA_FOE_VLAN_TPID_8021Q;
++		break;
++	case ETH_P_8021AD:
++		pon->vlan_tpid = AIROHA_FOE_VLAN_TPID_8021AD;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	pon->vlan_tci = FIELD_PREP(VLAN_PRIO_MASK, tag->pbit) |
++			FIELD_PREP(VLAN_VID_MASK, tag->vid);
++
++	return 0;
++}
++
++/**
++ * airoha_get_pon_egress() - resolve the PON egress of a flow
++ * @eth:	the frame engine
++ * @netdev:	the egress device of the flow, which carries a PON pointer
++ * @data:	the flow data parsed from the flow rule. Its number of VLAN tags
++ *		becomes that of the frames as they leave the ONU
++ * @pon:	filled in on success
++ *
++ * A PON interface is none of this driver's ports: its frames leave through the
++ * conduit, which is one of them, carrying the GEM port and the T-CONT channel
++ * that net/pon resolved. Ask for the same values for a whole flow, mapped
++ * from the P-bit of its outer tag by the 802.1p mapper the transmit path
++ * uses, so that a bound entry leaves the ONU where its frames leave it.
++ *
++ * Context: Process context, with flow_offload_mutex held. Takes the PON
++ * instance lock.
++ * Return: 0 with @pon filled in, -ENODEV for a device that carries the
++ * pointer without being a PON interface, which the conduit itself does,
++ * -EINVAL when the conduit is not a port of this driver, -EOPNOTSUPP for tags
++ * that the FOE entry cannot carry, or another negative errno from
++ * pon_netdev_info_get().
++ */
++static int airoha_get_pon_egress(struct airoha_eth *eth,
++				 struct net_device *netdev,
++				 struct airoha_flow_data *data,
++				 struct airoha_pon_egress *pon)
++{
++	struct pon_flow_key key = {};
++	struct pon_netdev_info info;
++	struct airoha_gdm_dev *dev;
++	int err, i;
++
++	key.num_tags = data->vlan.num;
++	for (i = 0; i < data->vlan.num; i++) {
++		key.tags[i].tpid = ntohs(data->vlan.hdr[i].proto);
++		key.tags[i].vid = data->vlan.hdr[i].id;
++	}
++	if (data->vlan.num) {
++		key.pbit = data->vlan.hdr[0].prio;
++		key.pbit_valid = true;
++	}
++
++	err = pon_netdev_info_get(netdev, &key, &info);
++	if (err)
++		return err;
++
++	dev = netdev_priv(info.conduit);
++	if (airoha_is_valid_gdm_dev(eth, dev)) {
++		pon->gem = info.gem_id;
++		pon->channel = info.channel;
++		pon->queue = airoha_pon_data_queue(info.channel, info.queue);
++		pon->port_id = dev->port->id;
++		pon->pse_port = airoha_get_fe_port(dev);
++		err = airoha_set_pon_tag(&info, data, pon);
++		pon->valid = !err;
++	} else {
++		err = -EINVAL;
++	}
++
++	pon_netdev_info_put(&info);
++
++	return err;
++}
++
++/**
++ * airoha_get_pon_ingress_dev() - the PON device a flow arrives on
++ * @rule:	the flow rule, whose meta key names the ingress device
++ * @odev:	the egress device, whose network namespace is searched
++ *
++ * Return: the PON interface a flow arrives on, held, or NULL when it arrives
++ * on anything else. A device that carries a PON pointer counts, the conduit
++ * included.
++ */
++static struct net_device *airoha_get_pon_ingress_dev(struct flow_rule *rule,
++						     struct net_device *odev)
++{
++	struct flow_match_meta match;
++	struct net_device *idev;
++
++	flow_rule_match_meta(rule, &match);
++	if (!match.key->ingress_ifindex)
++		return NULL;
++
++	idev = dev_get_by_index(dev_net(odev), match.key->ingress_ifindex);
++	if (!idev)
++		return NULL;
++
++	if (netdev_uses_pon(idev))
++		return idev;
++
++	dev_put(idev);
++
++	return NULL;
++}
++
++/**
++ * airoha_get_pon_ingress_key() - the VLAN tag a flow from the PON arrives with
++ * @rule:	the flow rule
++ * @key:	filled in with the tag, or with no tag
++ *
++ * Return: 0 with @key filled in, or -EOPNOTSUPP for a second tag, and for a
++ * match on a part of the VID or on the priority.
++ */
++static int airoha_get_pon_ingress_key(struct flow_rule *rule,
++				      struct pon_flow_key *key)
++{
++	struct flow_match_vlan match;
++
++	memset(key, 0, sizeof(*key));
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN))
++		return -EOPNOTSUPP;
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN))
++		return 0;
++
++	flow_rule_match_vlan(rule, &match);
++	if (match.mask->vlan_id != VLAN_VID_MASK || match.mask->vlan_priority)
++		return -EOPNOTSUPP;
++
++	key->num_tags = 1;
++	key->tags[0].tpid = ntohs(match.key->vlan_tpid);
++	key->tags[0].vid = match.key->vlan_id;
++
++	return 0;
++}
++
+ static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
+ 					    struct ethhdr *eh)
+ {
+@@ -347,9 +532,11 @@ static int airoha_ppe_foe_entry_prepare(
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+ 					struct airoha_flow_data *data,
+-					int l4proto, u8 dsfield)
++					int l4proto, u8 dsfield,
++					const struct airoha_pon_egress *pon)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
++	u8 vlan_tpid = pon->valid ? pon->vlan_tpid : data->vlan.num;
+ 	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
+ 	struct airoha_foe_mac_info_common *l2;
+ 	u8 smac_id = 0xf;
+@@ -360,7 +547,7 @@ static int airoha_ppe_foe_entry_prepare(
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, type) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_UDP, l4proto == IPPROTO_UDP) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, data->vlan.num) |
+-	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, data->vlan.num) |
++	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, vlan_tpid) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num) |
+ 	      AIROHA_FOE_IB1_BIND_TTL;
+ 	hwe->ib1 = val;
+@@ -369,8 +556,17 @@ static int airoha_ppe_foe_entry_prepare(
+ 	if (netdev) {
+ 		struct airoha_wdma_info info = {};
+ 
+-		if (!airoha_ppe_get_wdma_info(netdev, data->eth.h_dest,
+-					      &info)) {
++		if (pon->valid) {
++			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, pon->channel) |
++				 FIELD_PREP(AIROHA_FOE_QID, pon->queue);
++			val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
++					  pon->pse_port) |
++			       FIELD_PREP(AIROHA_FOE_IB2_NBQ, pon->channel) |
++			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
++			       AIROHA_FOE_IB2_PSE_QOS;
++			smac_id = pon->port_id;
++		} else if (!airoha_ppe_get_wdma_info(netdev, data->eth.h_dest,
++						     &info)) {
+ 			val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, info.idx) |
+ 			       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+ 					  FE_PSE_PORT_CDM4);
+@@ -467,13 +663,15 @@ static int airoha_ppe_foe_entry_prepare(
+ 	}
+ 
+ 	if (data->vlan.num) {
+-		l2->vlan1 = data->vlan.hdr[0].id;
++		l2->vlan1 = pon->valid ? pon->vlan_tci : data->vlan.hdr[0].id;
+ 		if (data->vlan.num == 2)
+ 			l2->vlan2 = data->vlan.hdr[1].id;
+ 	}
+ 
+ 	if (wlan_etype >= 0) {
+ 		l2->etype = wlan_etype;
++	} else if (pon->valid) {
++		l2->etype = pon->gem;
+ 	} else if (dsa_port >= 0) {
+ 		l2->etype = BIT(dsa_port);
+ 		l2->etype |= !data->vlan.num ? BIT(15) : 0;
+@@ -848,6 +1046,8 @@ static void airoha_ppe_foe_flow_remove_e
+ {
+ 	spin_lock_bh(&ppe_lock);
+ 
++	hlist_del_init(&e->pon_node);
++
+ 	if (e->type == FLOW_TYPE_L2)
+ 		airoha_ppe_foe_remove_l2_flow(ppe, e);
+ 	else
+@@ -856,6 +1056,54 @@ static void airoha_ppe_foe_flow_remove_e
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
++/**
++ * airoha_ppe_flow_flush_pon() - drop the bound flows of a PON egress
++ * @ppe: the engine
++ * @gem: the GEM port to drop, or PON_GEM_ANY for every one of them
++ *
++ * A GEM port that is deleted, a mapper rule that changes and a link that
++ * returns with its T-CONTs bound to other channels all leave entries naming
++ * something the ONU no longer means. A bound entry says nothing about the PON
++ * that another egress could not also say, so the flows of one are kept on
++ * their own list as they are committed and that list selects them. A flow
++ * that only arrives on the PON is on the list without a GEM port, because
++ * nothing in its rule says which one carried it. Every flush takes it.
++ * A flow resolved before a flush and committed after it is not on the list
++ * yet, so each flush also advances the flush generation;
++ * airoha_ppe_foe_flow_commit_entry() refuses a flow resolved in an older one.
++ *
++ * Runs in the PON device's own context, never on the path that answers the
++ * OLT. The flow is left for the flowtable to destroy: the driver stops
++ * reporting it as used, the flowtable ages it out and the next packet offers
++ * it again with whatever GEM port and channel it resolves to then.
++ *
++ * Context: Called with the PON instance lock held. Takes ppe_lock with
++ * bottom halves disabled and does not sleep.
++ */
++void airoha_ppe_flow_flush_pon(struct airoha_ppe *ppe, u16 gem)
++{
++	struct airoha_flow_table_entry *entry;
++	struct hlist_node *n;
++
++	spin_lock_bh(&ppe_lock);
++	ppe->pon_flush_gen++;
++	hlist_for_each_entry_safe(entry, n, &ppe->pon_flows, pon_node) {
++		bool named = entry->pon_gem != PON_GEM_ANY;
++
++		if (gem != PON_GEM_ANY && named && entry->pon_gem != gem)
++			continue;
++
++		if (entry->type == FLOW_TYPE_L2)
++			airoha_ppe_foe_remove_l2_flow(ppe, entry);
++		else
++			airoha_ppe_foe_remove_flow(ppe, entry);
++
++		hlist_del_init(&entry->pon_node);
++		WRITE_ONCE(entry->flushed, true);
++	}
++	spin_unlock_bh(&ppe_lock);
++}
++
+ static int
+ airoha_ppe_foe_commit_subflow_entry(struct airoha_ppe *ppe,
+ 				    struct airoha_flow_table_entry *e,
+@@ -978,23 +1226,37 @@ airoha_ppe_foe_l2_flow_commit_entry(stru
+ }
+ 
+ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
+-					    struct airoha_flow_table_entry *e)
++					    struct airoha_flow_table_entry *e,
++					    u32 pon_flush_gen)
+ {
+ 	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
++	int err = 0;
+ 	u32 hash;
+ 
+-	if (type == PPE_PKT_TYPE_BRIDGE)
+-		return airoha_ppe_foe_l2_flow_commit_entry(ppe, e);
++	spin_lock_bh(&ppe_lock);
+ 
+-	hash = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
+-	e->type = FLOW_TYPE_L4;
+-	e->hash = 0xffff;
++	if (e->pon && ppe->pon_flush_gen != pon_flush_gen) {
++		err = -EAGAIN;
++		goto unlock;
++	}
+ 
+-	spin_lock_bh(&ppe_lock);
+-	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
++	if (type == PPE_PKT_TYPE_BRIDGE) {
++		err = airoha_ppe_foe_l2_flow_commit_entry(ppe, e);
++		if (err)
++			goto unlock;
++	} else {
++		hash = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
++		e->type = FLOW_TYPE_L4;
++		e->hash = 0xffff;
++		hlist_add_head(&e->list, &ppe->foe_flow[hash]);
++	}
++
++	if (e->pon)
++		hlist_add_head(&e->pon_node, &ppe->pon_flows);
++unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ 
+-	return 0;
++	return err;
+ }
+ 
+ static int airoha_ppe_get_entry_idle_time(struct airoha_ppe *ppe, u32 ib1)
+@@ -1091,22 +1353,53 @@ static int airoha_ppe_entry_idle_time(st
+ 	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ }
+ 
++/**
++ * airoha_ppe_flow_entry_destroy() - unbind, forget and free a flow entry
++ * @eth:	the frame engine
++ * @entry:	the entry, found in the flow table
++ *
++ * The flow table belongs to flow_offload_mutex, which the PON flush cannot
++ * take: it runs under the PON instance lock and the order is the other way
++ * round. So the flush only marks an entry. Whichever of the two paths that
++ * hold the mutex reaches it first drops it. A flow that still carries
++ * traffic is offered again every refresh interval, so that is usually
++ * airoha_ppe_flow_offload_replace() rather than
++ * airoha_ppe_flow_offload_destroy().
++ *
++ * Context: Called with flow_offload_mutex held. Takes ppe_lock.
++ */
++static void airoha_ppe_flow_entry_destroy(struct airoha_eth *eth,
++					  struct airoha_flow_table_entry *entry)
++{
++	airoha_ppe_foe_flow_remove_entry(eth->ppe, entry);
++	rhashtable_remove_fast(&eth->flow_table, &entry->node,
++			       airoha_flow_table_params);
++	kfree(entry);
++}
++
+ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 					   struct flow_cls_offload *f)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_flow_data data = {};
++	struct airoha_pon_egress pon = {};
+ 	struct net_device *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
++	bool pon_ingress = false;
++	u32 pon_flush_gen;
+ 	u16 addr_type = 0;
+ 
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params))
+-		return -EEXIST;
++	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
++			      airoha_flow_table_params);
++	if (e) {
++		if (!READ_ONCE(e->flushed))
++			return -EEXIST;
++		airoha_ppe_flow_entry_destroy(eth, e);
++	}
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+ 		return -EOPNOTSUPP;
+@@ -1184,6 +1477,7 @@ static int airoha_ppe_flow_offload_repla
+ 
+ 			data.vlan.hdr[data.vlan.num].id = act->vlan.vid;
+ 			data.vlan.hdr[data.vlan.num].proto = act->vlan.proto;
++			data.vlan.hdr[data.vlan.num].prio = act->vlan.prio;
+ 			data.vlan.num++;
+ 			break;
+ 		case FLOW_ACTION_VLAN_POP:
+@@ -1204,8 +1498,37 @@ static int airoha_ppe_flow_offload_repla
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
++	spin_lock_bh(&ppe_lock);
++	pon_flush_gen = eth->ppe->pon_flush_gen;
++	spin_unlock_bh(&ppe_lock);
++
++	if (odev && netdev_uses_pon(odev)) {
++		err = airoha_get_pon_egress(eth, odev, &data, &pon);
++		if (err && err != -ENODEV)
++			return err;
++	}
++
++	if (odev) {
++		struct pon_netdev_rx_info rx_info;
++		struct pon_flow_key rx_key;
++		struct net_device *idev;
++
++		idev = airoha_get_pon_ingress_dev(rule, odev);
++		if (idev) {
++			err = airoha_get_pon_ingress_key(rule, &rx_key);
++			if (!err)
++				err = pon_netdev_rx_tag_get(idev, &rx_key,
++							    &rx_info);
++			dev_put(idev);
++			if (err)
++				return err < 0 ? err : -EOPNOTSUPP;
++
++			pon_ingress = true;
++		}
++	}
++
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+-					   &data, l4proto, dsfield);
++					   &data, l4proto, dsfield, &pon);
+ 	if (err)
+ 		return err;
+ 
+@@ -1278,9 +1601,11 @@ static int airoha_ppe_flow_offload_repla
+ 		return -ENOMEM;
+ 
+ 	e->cookie = f->cookie;
++	e->pon = pon.valid || pon_ingress;
++	e->pon_gem = pon.valid ? pon.gem : PON_GEM_ANY;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+-	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
++	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e, pon_flush_gen);
+ 	if (err)
+ 		goto free_entry;
+ 
+@@ -1309,10 +1634,7 @@ static int airoha_ppe_flow_offload_destr
+ 	if (!e)
+ 		return -ENOENT;
+ 
+-	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
+-	rhashtable_remove_fast(&eth->flow_table, &e->node,
+-			       airoha_flow_table_params);
+-	kfree(e);
++	airoha_ppe_flow_entry_destroy(eth, e);
+ 
+ 	return 0;
+ }
+@@ -1363,6 +1685,9 @@ static int airoha_ppe_flow_offload_stats
+ 	if (!e)
+ 		return -ENOENT;
+ 
++	if (READ_ONCE(e->flushed))
++		return -ENOENT;
++
+ 	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
+ 	f->stats.lastused = jiffies - idle * HZ;
+ 
