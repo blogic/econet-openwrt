@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Sep 2026 12:00:00 +0200
+Subject: [PATCH] net: add the PON device drivers directory
+
+drivers/net/pon holds the drivers a PON device needs beside its MAC and
+its PHY: the optical module under optics/.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+
+---
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -534,6 +534,8 @@
+ 
+ source "drivers/net/plip/Kconfig"
+ 
++source "drivers/net/pon/Kconfig"
++
+ source "drivers/net/ppp/Kconfig"
+ 
+ source "drivers/net/slip/Kconfig"
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -28,6 +28,7 @@ obj-y += phy/
+ obj-y += pse-pd/
+ obj-y += mdio/
+ obj-y += pcs/
++obj-$(CONFIG_PON) += pon/
+ obj-$(CONFIG_RIONET) += rionet.o
+ obj-$(CONFIG_NET_TEAM) += team/
+ obj-$(CONFIG_TUN) += tun.o

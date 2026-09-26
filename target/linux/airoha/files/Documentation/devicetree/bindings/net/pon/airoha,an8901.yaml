@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/pon/airoha,an8901.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Airoha AN8901 PON optical module controller
+
+maintainers:
+  - John Crispin <john@phrozen.org>
+
+description: |
+  The AN8901 is the controller of a soldered PON optical module. It answers
+  on the two I2C addresses SFF-8472 assigns: the diagnostics (A2) and the
+  serial identifier (A0). The controller runs firmware; the calibration of
+  the module is held in board flash rather than in the module.
+
+properties:
+  compatible:
+    const: airoha,an8901
+
+  reg:
+    minItems: 1
+    items:
+      - description: The diagnostics address, 0x51 as SFF-8472 assigns it.
+      - description:
+          The serial identifier address, 0x50 as SFF-8472 assigns it. When
+          it is left out the controller takes the address one below the
+          diagnostics address.
+
+  reg-names:
+    minItems: 1
+    items:
+      - const: a2
+      - const: a0
+
+  nvmem-cells:
+    maxItems: 1
+    description: The calibration block of the module.
+
+  nvmem-cell-names:
+    const: calibration
+
+required:
+  - compatible
+  - reg
+  - nvmem-cells
+  - nvmem-cell-names
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+      #address-cells = <1>;
+      #size-cells = <0>;
+
+      optics@51 {
+        compatible = "airoha,an8901";
+        reg = <0x51>, <0x50>;
+        reg-names = "a2", "a0";
+
+        nvmem-cells = <&pon_calibration>;
+        nvmem-cell-names = "calibration";
+      };
+    };

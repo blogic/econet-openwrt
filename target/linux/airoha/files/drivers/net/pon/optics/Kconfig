@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Optical module drivers
+#
+
+config PON_OPTICS_AN8901
+	tristate "Airoha AN8901 optical module"
+	depends on I2C
+	depends on OF
+	depends on NVMEM
+	depends on HWMON || HWMON=n
+	select FW_LOADER
+	select REGMAP_I2C
+	help
+	  Driver for the Airoha AN8901 laser driver and burst mode
+	  controller, the active part of the optical module on Airoha
+	  XGS-PON boards. It loads the firmware of the module's
+	  microcontroller and restores the calibration that manufacturing
+	  left in board flash. It reports the module's temperature,
+	  supply, bias current and optical power through hwmon.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called an8901.
