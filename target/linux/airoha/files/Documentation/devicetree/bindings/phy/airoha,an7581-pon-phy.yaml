@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/airoha,an7581-pon-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Airoha AN7581 PON PHY
+
+maintainers:
+  - John Crispin <john@phrozen.org>
+
+description:
+  The PON PHY of the Airoha AN7581 brings the burst mode serial link of the
+  PON MAC up and reports its state, which is the signal detect and loss of
+  signal of the optical module, the downstream synchronization and the FEC
+  counters. The serdes itself belongs to the PCS the pcs-handle names.
+
+properties:
+  compatible:
+    const: airoha,an7581-pon-phy
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  "#phy-cells":
+    const: 0
+
+  pcs-handle:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: Phandle to the PCS that owns the PON serdes.
+
+  airoha,scu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the system control unit syscon, which holds the PHY reset
+      and the WAN multiplexer.
+
+  airoha,chip-scu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the chip system control unit syscon, which holds the pin
+      mode of the PON signals.
+
+  tx-disable-gpios:
+    maxItems: 1
+    description:
+      The transmitter disable line of the optical module, active when the
+      transmitter is off. Optional; without it the PHY cannot switch the
+      transmitter off. Only the reset of the PON MAC then stops its bursts.
+
+  tx-burst-enable-gpios:
+    maxItems: 1
+    description:
+      The burst enable line of the optical module, driven by the PMA.
+
+  airoha,sfp-valid-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 15
+    description:
+      The active level of each status line of the optical module as the PHY
+      samples them, one bit per line. A property of the soldered module.
+      The PHY field has four bits.
+
+  airoha,pma-signal-cfg:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      The two configuration words that tell the PMA how to read the status
+      lines of the optical module. A property of the soldered module.
+
+  airoha,rx-gain:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 3
+    description:
+      The receive front end gain the soldered optical module converges on.
+      The PMA field is two bits wide.
+
+  airoha,rx-peaking:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 15
+    description:
+      The receive front end peaking the soldered optical module converges
+      on. The PMA field is four bits wide.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - "#phy-cells"
+  - pcs-handle
+  - airoha,scu
+  - airoha,chip-scu
+  - airoha,sfp-valid-level
+  - airoha,pma-signal-cfg
+  - airoha,rx-gain
+  - airoha,rx-peaking
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/gpio/gpio.h>
+
+    soc {
+      #address-cells = <2>;
+      #size-cells = <2>;
+
+      pon-phy@1faf0000 {
+        compatible = "airoha,an7581-pon-phy";
+        reg = <0 0x1faf0000 0 0x2000>;
+
+        interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+
+        #phy-cells = <0>;
+
+        pcs-handle = <&pon_pcs>;
+        airoha,scu = <&scuclk>;
+        airoha,chip-scu = <&chip_scu>;
+
+        tx-disable-gpios = <&pinctrl 38 GPIO_ACTIVE_HIGH>;
+        tx-burst-enable-gpios = <&pinctrl 41 GPIO_ACTIVE_HIGH>;
+
+        airoha,sfp-valid-level = <0x00000009>;
+        airoha,pma-signal-cfg = <0x00010001 0x01010100>;
+        airoha,rx-gain = <2>;
+        airoha,rx-peaking = <0>;
+      };
+    };

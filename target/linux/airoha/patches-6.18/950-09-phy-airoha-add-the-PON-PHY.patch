@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Mon, 28 Sep 2026 12:00:00 +0200
+Subject: [PATCH] phy: airoha: add the PON PHY of the AN7581
+
+The PON PHY of the Airoha AN7581 is a generic PHY that runs PHY_MODE_PON:
+the PON digital block, the controls of the optical module and the PHY
+interrupt. The serdes belongs to the Airoha PCS driver. The PHY reports
+the downstream synchronization and its loss to the PON MAC driver through
+the PON subsystem.
+
+The KUnit symbol PHY_AIROHA_PON_KUNIT_TEST builds the tests of the FEC
+counters into the driver.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+
+---
+--- a/drivers/phy/airoha/Kconfig
++++ b/drivers/phy/airoha/Kconfig
+@@ -43,3 +43,33 @@ config PHY_AIROHA_AN7583_USB
+ 	  Say 'Y' here to add support for Airoha AN7583 USB PHY driver.
+ 	  This driver create the basic PHY instance and provides initialize
+ 	  callback for USB port.
++
++config PHY_AIROHA_PON
++	tristate "Airoha AN7581 PON PHY Driver"
++	depends on ARCH_AIROHA || COMPILE_TEST
++	depends on OF
++	depends on PON
++	depends on PCS_AIROHA
++	select GENERIC_PHY
++	select MFD_SYSCON
++	help
++	  Say 'Y' here to add support for the PON PHY of the Airoha AN7581:
++	  the PON digital block, the controls of the optical module and the
++	  PHY interrupt. The serdes is driven through the Airoha PCS driver.
++	  The PHY reports the downstream synchronization and its loss to the
++	  PON MAC driver through the PON subsystem.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called phy-airoha-pon.
++
++config PHY_AIROHA_PON_KUNIT_TEST
++	bool "KUnit tests for the Airoha PON PHY driver" if !KUNIT_ALL_TESTS
++	depends on PHY_AIROHA_PON
++	depends on KUNIT=y || (KUNIT && PHY_AIROHA_PON=m)
++	default KUNIT_ALL_TESTS
++	help
++	  Enable this option to test the FEC counters of the Airoha PON PHY
++	  driver with kunit. The tests stub the register access, so they
++	  run without the hardware.
++
++	  If unsure, say N.
+--- a/drivers/phy/airoha/Makefile
++++ b/drivers/phy/airoha/Makefile
+@@ -4,3 +4,4 @@ obj-$(CONFIG_PHY_AIROHA_AN7581_PCIE)	+=
+ obj-$(CONFIG_PHY_AIROHA_AN7583_PCIE)	+= phy-an7583-pcie.o
+ obj-$(CONFIG_PHY_AIROHA_AN7581_USB)	+= phy-an7581-usb.o
+ obj-$(CONFIG_PHY_AIROHA_AN7583_USB)	+= phy-an7583-usb.o
++obj-$(CONFIG_PHY_AIROHA_PON)		+= phy-airoha-pon.o
