@@ -56,6 +56,7 @@ define KernelPackage/mt76-core
   $(KernelPackage/mt76-default)
   TITLE:=MediaTek MT76xx wireless driver
   HIDDEN:=1
+  DEPENDS+=+TARGET_airoha_an7581:kmod-airoha-eth
   FILES:=\
 	$(PKG_BUILD_DIR)/mt76.ko
 endef

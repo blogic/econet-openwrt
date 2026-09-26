@@ -972,6 +972,36 @@
 			};
 		};
 
+		pon_phy: pon-phy@1faf0000 {
+			compatible = "airoha,an7581-pon-phy";
+			reg = <0 0x1faf0000 0 0x2000>;
+
+			interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+
+			#phy-cells = <0>;
+
+			pcs-handle = <&pon_pcs>;
+			airoha,scu = <&scuclk>;
+			airoha,chip-scu = <&chip_scu>;
+
+			status = "disabled";
+		};
+
+		pon: pon@1fb65000 {
+			compatible = "airoha,an7581-pon";
+			reg = <0 0x1fb65000 0 0x1000>;
+
+			interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "mac", "dying-gasp";
+
+			airoha,scu = <&scuclk>;
+			phys = <&pon_phy>;
+			phy-names = "pon";
+
+			status = "disabled";
+		};
+
 		switch: switch@1fb58000 {
 			compatible = "airoha,en7581-switch";
 			reg = <0 0x1fb58000 0 0x8000>;
