@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# PON device drivers
+#
+
+if PON
+
+menu "PON device drivers"
+
+source "drivers/net/pon/optics/Kconfig"
+
+endmenu
+
+endif # PON

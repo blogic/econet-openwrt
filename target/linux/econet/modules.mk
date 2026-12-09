@@ -18,3 +18,19 @@ define KernelPackage/en751221-eth/description
 endef
 
 $(eval $(call KernelPackage,en751221-eth))
+
+define KernelPackage/pon-optics-en7571
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=EcoNet EN7571 laser driver
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon +kmod-hwmon-core +kmod-regmap-i2c
+  KCONFIG:=CONFIG_PON_OPTICS_EN7571
+  FILES:=$(LINUX_DIR)/drivers/net/pon/optics/en7571.ko
+  AUTOLOAD:=$(call AutoProbe,en7571)
+endef
+
+define KernelPackage/pon-optics-en7571/description
+ Kernel module for the EcoNet EN7571 laser driver: restores its
+ calibration over I2C and reports its diagnostics through hwmon.
+endef
+
+$(eval $(call KernelPackage,pon-optics-en7571))
