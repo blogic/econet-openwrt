@@ -1,0 +1,260 @@
+From: John Crispin <john@phrozen.org>
+Subject: [PATCH] bridge: add the multicast options netifd lacked
+
+An OMCI daemon derives a bridge's multicast behaviour from what the OLT
+provisions in ITU-T G.988 ME 309 and ME 310, and three of those values had
+no option here, so the daemon had to write them behind netifd's back with
+rtnetlink.
+
+Two are per port. multicast_flood writes brport/multicast_flood, beside the
+broadcast_flood that is already there. multicast_max_groups has no sysfs
+file, so it goes over netlink as IFLA_BRPORT_MCAST_MAX_GROUPS.
+
+One is per bridge. membership_interval overrides the value
+system_bridge_mcast_put() computes from the robustness and the two query
+intervals, and the querier interval follows it as before. The IGMP and MLD
+versions of the bridge have the options snoop_igmp_version and
+snoop_mld_version already.
+
+---
+--- a/bridge.c
++++ b/bridge.c
+@@ -39,6 +39,7 @@
+ 	BRIDGE_ATTR_QUERY_INTERVAL,
+ 	BRIDGE_ATTR_QUERY_RESPONSE_INTERVAL,
+ 	BRIDGE_ATTR_LAST_MEMBER_INTERVAL,
++	BRIDGE_ATTR_MEMBERSHIP_INTERVAL,
+ 	BRIDGE_ATTR_VLAN_FILTERING,
+ 	BRIDGE_ATTR_VLANS,
+ 	BRIDGE_ATTR_STP_KERNEL,
+@@ -65,6 +66,7 @@
+ 	[BRIDGE_ATTR_QUERY_INTERVAL] = { "query_interval", BLOBMSG_TYPE_INT32 },
+ 	[BRIDGE_ATTR_QUERY_RESPONSE_INTERVAL] = { "query_response_interval", BLOBMSG_TYPE_INT32 },
+ 	[BRIDGE_ATTR_LAST_MEMBER_INTERVAL] = { "last_member_interval", BLOBMSG_TYPE_INT32 },
++	[BRIDGE_ATTR_MEMBERSHIP_INTERVAL] = { "membership_interval", BLOBMSG_TYPE_INT32 },
+ 	[BRIDGE_ATTR_VLAN_FILTERING] = { "vlan_filtering", BLOBMSG_TYPE_BOOL },
+ 	[BRIDGE_ATTR_VLANS] = { "vlans", BLOBMSG_TYPE_TABLE },
+ 	[BRIDGE_ATTR_STP_KERNEL] = { "stp_kernel", BLOBMSG_TYPE_BOOL },
+@@ -1893,6 +1895,8 @@
+ 	blobmsg_add_u32(b, "query_interval", cfg->query_interval);
+ 	blobmsg_add_u32(b, "query_response_interval", cfg->query_response_interval);
+ 	blobmsg_add_u32(b, "last_member_interval", cfg->last_member_interval);
++	if (cfg->flags & BRIDGE_OPT_MEMBERSHIP_INTERVAL)
++		blobmsg_add_u32(b, "membership_interval", cfg->membership_interval);
+ 	if (cfg->flags & BRIDGE_OPT_SNOOP_IGMP_VERSION)
+ 		blobmsg_add_u32(b, "snoop_igmp_version", cfg->snoop_igmp_version);
+ 	if (cfg->flags & BRIDGE_OPT_SNOOP_MLD_VERSION)
+@@ -2223,6 +2227,11 @@
+ 			D(DEVICE, "Bridge snoop_mld_version %d not supported", cfg->snoop_mld_version);
+ 	}
+ 
++	if ((cur = tb[BRIDGE_ATTR_MEMBERSHIP_INTERVAL])) {
++		cfg->membership_interval = blobmsg_get_u32(cur);
++		cfg->flags |= BRIDGE_OPT_MEMBERSHIP_INTERVAL;
++	}
++
+ 	if ((cur = tb[BRIDGE_ATTR_AGEING_TIME])) {
+ 		cfg->ageing_time = blobmsg_get_u32(cur);
+ 		cfg->flags |= BRIDGE_OPT_AGEING_TIME;
+--- a/device.c
++++ b/device.c
+@@ -61,10 +61,12 @@
+ 	[DEV_ATTR_MULTICAST_TO_UNICAST] = { .name = "multicast_to_unicast", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_MULTICAST_ROUTER] = { .name = "multicast_router", .type = BLOBMSG_TYPE_INT32 },
+ 	[DEV_ATTR_MULTICAST_FAST_LEAVE] = { .name = "multicast_fast_leave", . type = BLOBMSG_TYPE_BOOL },
++	[DEV_ATTR_MULTICAST_MAX_GROUPS] = { .name = "multicast_max_groups", .type = BLOBMSG_TYPE_INT32 },
+ 	[DEV_ATTR_MULTICAST] = { .name ="multicast", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_LEARNING] = { .name ="learning", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_UNICAST_FLOOD] = { .name ="unicast_flood", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_BROADCAST_FLOOD] = { .name ="broadcast_flood", .type = BLOBMSG_TYPE_BOOL },
++	[DEV_ATTR_MULTICAST_FLOOD] = { .name ="multicast_flood", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_SENDREDIRECTS] = { .name = "sendredirects", .type = BLOBMSG_TYPE_BOOL },
+ 	[DEV_ATTR_NEIGHLOCKTIME] = { .name = "neighlocktime", .type = BLOBMSG_TYPE_INT32 },
+ 	[DEV_ATTR_ISOLATE] = { .name = "isolate", .type = BLOBMSG_TYPE_BOOL },
+@@ -339,9 +341,11 @@
+ 	n->multicast_to_unicast = s->multicast_to_unicast;
+ 	n->multicast_router = s->multicast_router;
+ 	n->multicast_fast_leave = s->multicast_fast_leave;
++	n->multicast_max_groups = s->multicast_max_groups;
+ 	n->learning = s->learning;
+ 	n->unicast_flood = s->unicast_flood;
+ 	n->broadcast_flood = s->broadcast_flood;
++	n->multicast_flood = s->multicast_flood;
+ 	n->sendredirects = s->flags & DEV_OPT_SENDREDIRECTS ?
+ 		s->sendredirects : os->sendredirects;
+ 	n->drop_v4_unicast_in_l2_multicast = s->flags & DEV_OPT_DROP_V4_UNICAST_IN_L2_MULTICAST ?
+@@ -593,6 +597,11 @@
+ 		s->flags |= DEV_OPT_MULTICAST_FAST_LEAVE;
+ 	}
+ 
++	if ((cur = tb[DEV_ATTR_MULTICAST_MAX_GROUPS])) {
++		s->multicast_max_groups = blobmsg_get_u32(cur);
++		s->flags |= DEV_OPT_MULTICAST_MAX_GROUPS;
++	}
++
+ 	if ((cur = tb[DEV_ATTR_MULTICAST])) {
+ 		s->multicast = blobmsg_get_bool(cur);
+ 		s->flags |= DEV_OPT_MULTICAST;
+@@ -613,6 +622,11 @@
+ 		s->flags |= DEV_OPT_BROADCAST_FLOOD;
+ 	}
+ 
++	if ((cur = tb[DEV_ATTR_MULTICAST_FLOOD])) {
++		s->multicast_flood = blobmsg_get_bool(cur);
++		s->flags |= DEV_OPT_MULTICAST_FLOOD;
++	}
++
+ 	if ((cur = tb[DEV_ATTR_SENDREDIRECTS])) {
+ 		s->sendredirects = blobmsg_get_bool(cur);
+ 		s->flags |= DEV_OPT_SENDREDIRECTS;
+@@ -1778,6 +1792,8 @@
+ 			blobmsg_add_u32(b, "multicast_router", st.multicast_router);
+ 		if (st.flags & DEV_OPT_MULTICAST_FAST_LEAVE)
+ 			blobmsg_add_u8(b, "multicast_fast_leave", st.multicast_fast_leave);
++		if (st.flags & DEV_OPT_MULTICAST_MAX_GROUPS)
++			blobmsg_add_u32(b, "multicast_max_groups", st.multicast_max_groups);
+ 		if (st.flags & DEV_OPT_MULTICAST)
+ 			blobmsg_add_u8(b, "multicast", st.multicast);
+ 		if (st.flags & DEV_OPT_LEARNING)
+@@ -1786,6 +1802,8 @@
+ 			blobmsg_add_u8(b, "unicast_flood", st.unicast_flood);
+ 		if (st.flags & DEV_OPT_BROADCAST_FLOOD)
+ 			blobmsg_add_u8(b, "broadcast_flood", st.broadcast_flood);
++		if (st.flags & DEV_OPT_MULTICAST_FLOOD)
++			blobmsg_add_u8(b, "multicast_flood", st.multicast_flood);
+ 		if (st.flags & DEV_OPT_SENDREDIRECTS)
+ 			blobmsg_add_u8(b, "sendredirects", st.sendredirects);
+ 		if (st.flags & DEV_OPT_DROP_V4_UNICAST_IN_L2_MULTICAST)
+--- a/device.h
++++ b/device.h
+@@ -72,9 +72,11 @@
+ 	DEV_ATTR_MULTICAST_TO_UNICAST,
+ 	DEV_ATTR_MULTICAST_ROUTER,
+ 	DEV_ATTR_MULTICAST_FAST_LEAVE,
++	DEV_ATTR_MULTICAST_MAX_GROUPS,
+ 	DEV_ATTR_LEARNING,
+ 	DEV_ATTR_UNICAST_FLOOD,
+ 	DEV_ATTR_BROADCAST_FLOOD,
++	DEV_ATTR_MULTICAST_FLOOD,
+ 	DEV_ATTR_ISOLATE,
+ 	DEV_ATTR_AUTH,
+ 	DEV_ATTR_SPEED,
+@@ -176,9 +178,11 @@
+ 	DEV_OPT_MULTICAST_TO_UNICAST		= 1ULL << DEV_ATTR_MULTICAST_TO_UNICAST,
+ 	DEV_OPT_MULTICAST_ROUTER		= 1ULL << DEV_ATTR_MULTICAST_ROUTER,
+ 	DEV_OPT_MULTICAST_FAST_LEAVE		= 1ULL << DEV_ATTR_MULTICAST_FAST_LEAVE,
++	DEV_OPT_MULTICAST_MAX_GROUPS		= 1ULL << DEV_ATTR_MULTICAST_MAX_GROUPS,
+ 	DEV_OPT_LEARNING			= 1ULL << DEV_ATTR_LEARNING,
+ 	DEV_OPT_UNICAST_FLOOD			= 1ULL << DEV_ATTR_UNICAST_FLOOD,
+ 	DEV_OPT_BROADCAST_FLOOD			= 1ULL << DEV_ATTR_BROADCAST_FLOOD,
++	DEV_OPT_MULTICAST_FLOOD			= 1ULL << DEV_ATTR_MULTICAST_FLOOD,
+ 	DEV_OPT_ISOLATE				= 1ULL << DEV_ATTR_ISOLATE,
+ 	DEV_OPT_AUTH				= 1ULL << DEV_ATTR_AUTH,
+ 	DEV_OPT_SPEED				= 1ULL << DEV_ATTR_SPEED,
+@@ -273,10 +277,12 @@
+ 	bool multicast_to_unicast;
+ 	unsigned int multicast_router;
+ 	bool multicast_fast_leave;
++	unsigned int multicast_max_groups;
+ 	bool multicast;
+ 	bool learning;
+ 	bool unicast_flood;
+ 	bool broadcast_flood;
++	bool multicast_flood;
+ 	bool sendredirects;
+ 	bool ip6segmentrouting;
+ 	bool isolate;
+--- a/system-linux.c
++++ b/system-linux.c
+@@ -668,6 +668,11 @@
+ 	system_set_dev_sysfs("brport/broadcast_flood", dev->ifname, val);
+ }
+ 
++static void system_bridge_set_multicast_flood(struct device *dev, const char *val)
++{
++	system_set_dev_sysfs("brport/multicast_flood", dev->ifname, val);
++}
++
+ static int system_get_disable_ipv6(struct device *dev, char *buf, const size_t buf_sz)
+ {
+ 	return system_get_dev_sysctl("ipv6/conf", "disable_ipv6",
+@@ -1088,6 +1093,28 @@
+ 	system_bridge_set_proxyarp_wifi(dev, dev->wireless_proxyarp ? "1" : "0");
+ }
+ 
++/* The port has no sysfs file for this one, so it goes over netlink. */
++static int system_bridge_set_multicast_max_groups(struct device *dev, uint32_t val)
++{
++	struct nlattr *protinfo;
++	struct nl_msg *msg;
++
++	msg = __system_ifinfo_msg(PF_BRIDGE, dev->ifindex, NULL, RTM_SETLINK, 0);
++	if (!msg)
++		return -1;
++
++	protinfo = nla_nest_start(msg, IFLA_PROTINFO | NLA_F_NESTED);
++	if (!protinfo) {
++		nlmsg_free(msg);
++		return -1;
++	}
++
++	nla_put_u32(msg, IFLA_BRPORT_MCAST_MAX_GROUPS, val);
++	nla_nest_end(msg, protinfo);
++
++	return system_rtnl_call(msg);
++}
++
+ int system_bridge_addif(struct device *bridge, struct device *dev)
+ {
+ 	char buf[64];
+@@ -1139,6 +1166,13 @@
+ 	    !dev->settings.broadcast_flood)
+ 		system_bridge_set_broadcast_flood(dev, "0");
+ 
++	if (dev->settings.flags & DEV_OPT_MULTICAST_FLOOD &&
++	    !dev->settings.multicast_flood)
++		system_bridge_set_multicast_flood(dev, "0");
++
++	if (dev->settings.flags & DEV_OPT_MULTICAST_MAX_GROUPS)
++		system_bridge_set_multicast_max_groups(dev, dev->settings.multicast_max_groups);
++
+ 	if (dev->settings.flags & DEV_OPT_ISOLATE &&
+ 	    dev->settings.isolate)
+ 		system_bridge_set_isolated(dev, "1");
+@@ -1270,11 +1304,15 @@
+ 	if (cfg->flags & BRIDGE_OPT_LAST_MEMBER_INTERVAL)
+ 		nla_put_u64(msg, attrs->last_member_intvl, cfg->last_member_interval);
+ 
+-	if (cfg->flags & BRIDGE_OPT_ROBUSTNESS ||
++	if (cfg->flags & BRIDGE_OPT_MEMBERSHIP_INTERVAL ||
++	    cfg->flags & BRIDGE_OPT_ROBUSTNESS ||
+ 	    cfg->flags & BRIDGE_OPT_QUERY_INTERVAL ||
+ 	    cfg->flags & BRIDGE_OPT_QUERY_RESPONSE_INTERVAL) {
+-		val = cfg->robustness * cfg->query_interval +
+-			cfg->query_response_interval;
++		if (cfg->flags & BRIDGE_OPT_MEMBERSHIP_INTERVAL)
++			val = cfg->membership_interval;
++		else
++			val = cfg->robustness * cfg->query_interval +
++				cfg->query_response_interval;
+ 
+ 		nla_put_u64(msg, attrs->membership_intvl, val);
+ 
+--- a/system.h
++++ b/system.h
+@@ -116,6 +116,7 @@
+ 	BRIDGE_OPT_LAST_MEMBER_INTERVAL	    = (1 << 4),
+ 	BRIDGE_OPT_SNOOP_IGMP_VERSION	    = (1 << 5),
+ 	BRIDGE_OPT_SNOOP_MLD_VERSION	    = (1 << 6),
++	BRIDGE_OPT_MEMBERSHIP_INTERVAL	    = (1 << 7),
+ };
+ 
+ struct bridge_config {
+@@ -131,6 +132,7 @@
+ 	int query_interval;
+ 	int query_response_interval;
+ 	int last_member_interval;
++	int membership_interval;
+ 	int snoop_igmp_version;
+ 	int snoop_mld_version;
+ 
