@@ -1,0 +1,32 @@
+From: John Crispin <john@phrozen.org>
+Subject: [PATCH] net: ethernet: add the EcoNet vendor directory
+
+Wire drivers/net/ethernet/econet into the build. The directory holds
+the Ethernet driver of the EcoNet EN751221 SoC family.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ drivers/net/ethernet/Kconfig  | 1 +
+ drivers/net/ethernet/Makefile | 1 +
+ 2 files changed, 2 insertions(+)
+
+--- a/drivers/net/ethernet/Kconfig
++++ b/drivers/net/ethernet/Kconfig
+@@ -69,6 +69,7 @@ config DNET
+ 
+ source "drivers/net/ethernet/dec/Kconfig"
+ source "drivers/net/ethernet/dlink/Kconfig"
++source "drivers/net/ethernet/econet/Kconfig"
+ source "drivers/net/ethernet/emulex/Kconfig"
+ source "drivers/net/ethernet/engleder/Kconfig"
+ source "drivers/net/ethernet/ezchip/Kconfig"
+--- a/drivers/net/ethernet/Makefile
++++ b/drivers/net/ethernet/Makefile
+@@ -37,6 +37,7 @@ obj-$(CONFIG_DM9000) += davicom/
+ obj-$(CONFIG_DNET) += dnet.o
+ obj-$(CONFIG_NET_VENDOR_DEC) += dec/
+ obj-$(CONFIG_NET_VENDOR_DLINK) += dlink/
++obj-$(CONFIG_NET_VENDOR_ECONET) += econet/
+ obj-$(CONFIG_NET_VENDOR_EMULEX) += emulex/
+ obj-$(CONFIG_NET_VENDOR_ENGLEDER) += engleder/
+ obj-$(CONFIG_NET_VENDOR_EZCHIP) += ezchip/

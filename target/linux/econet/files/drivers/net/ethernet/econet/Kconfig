@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config NET_VENDOR_ECONET
+	bool "EcoNet devices"
+	depends on ECONET || COMPILE_TEST
+	help
+	  If you have a network (Ethernet) device belonging to this class,
+	  say Y.
+
+	  Note that the answer to this question doesn't directly affect the
+	  kernel: saying N will just cause the configurator to skip all
+	  the questions about EcoNet devices. If you say Y, you will be
+	  asked for your specific device in the following questions.
+
+if NET_VENDOR_ECONET
+
+config NET_ECONET_EN751221_ETH
+	tristate "EcoNet EN751221 Ethernet support"
+	depends on HAS_IOMEM && HAS_DMA && OF
+	depends on PON || !PON
+	depends on NET_DSA || !NET_DSA
+	select PAGE_POOL
+	select IRQ_DOMAIN
+	select MFD_SYSCON
+	help
+	  This driver supports the two gigabit ethernet MACs of the
+	  EcoNet EN751221 SoC family. The first MAC faces the internal
+	  switch. The second MAC faces the xPON MAC and can act as the
+	  conduit of a PON MAC driver.
+
+config NET_ECONET_EN751221_ETH_PON
+	def_bool PON
+	depends on NET_ECONET_EN751221_ETH
+
+config NET_ECONET_EN751221_ETH_KUNIT_TEST
+	tristate "KUnit tests for the EcoNet EN751221 Ethernet driver" if !KUNIT_ALL_TESTS
+	depends on KUNIT && PON
+	depends on NET_DSA || !NET_DSA
+	depends on HAS_IOMEM && HAS_DMA
+	select PAGE_POOL
+	select IRQ_DOMAIN
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the EcoNet EN751221 Ethernet driver. One test runs
+	  the transmit rings against a fake of the QDMA. One test checks the
+	  queues and schedulers of the PON conduit. One test opens and stops
+	  a port against a fake of the frame engine registers. The others
+	  check the counters and the entries that the driver writes for
+	  offloaded flows.
+
+	  If unsure, say N.
+
+endif # NET_VENDOR_ECONET

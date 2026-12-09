@@ -97,11 +97,16 @@
 		reset-names = "fe", "qdma0", "qdma1", "gsw",
 			      "xpon-mac", "xpon-phy";
 
+		econet,scu = <&scuclk>;
+
 		#address-cells = <1>;
 		#size-cells = <0>;
 
 		interrupt-parent = <&intc>;
 		interrupts = <21>, <22>;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
 
 		gmac0: mac@0 {
 			compatible = "econet,eth-mac";
