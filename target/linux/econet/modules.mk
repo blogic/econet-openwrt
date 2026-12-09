@@ -68,3 +68,49 @@ define KernelPackage/en751221-gpon/description
 endef
 
 $(eval $(call KernelPackage,en751221-gpon))
+
+define KernelPackage/en751221-eth-kunit
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=KUnit tests of the EN751221 Ethernet driver
+  DEFAULT:=n
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon +kmod-kunit
+  KCONFIG:= \
+	CONFIG_NET_VENDOR_ECONET=y \
+	CONFIG_NET_ECONET_EN751221_ETH_KUNIT_TEST
+  FILES:= \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_pon_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_ppe_pppoe_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_ppe_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_ppe_flow_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_qdma_test.ko
+endef
+
+define KernelPackage/en751221-eth-kunit/description
+ KUnit tests of the Ethernet driver of the EcoNet EN751221 SoC family. They
+ run against fakes and touch no hardware. Nothing loads them at boot: use
+ modprobe to run them.
+endef
+
+$(eval $(call KernelPackage,en751221-eth-kunit))
+
+define KernelPackage/en751221-gpon-kunit
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=KUnit tests of the EN751221 GPON MAC driver
+  DEFAULT:=n
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon +kmod-kunit
+  KCONFIG:= \
+	CONFIG_NET_VENDOR_ECONET=y \
+	CONFIG_NET_ECONET_EN751221_GPON_KUNIT_TEST
+  FILES:= \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_gpon_hw_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_gpon_ploam_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_gpon_table_test.ko
+endef
+
+define KernelPackage/en751221-gpon-kunit/description
+ KUnit tests of the GPON MAC driver of the EcoNet EN751221 SoC family. They
+ run against fakes and touch no hardware. Nothing loads them at boot: use
+ modprobe to run them.
+endef
+
+$(eval $(call KernelPackage,en751221-gpon-kunit))

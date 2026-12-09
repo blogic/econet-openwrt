@@ -1328,3 +1328,24 @@ define KernelPackage/regulator-userspace-consumer/description
 endef
 
 $(eval $(call KernelPackage,regulator-userspace-consumer))
+
+define KernelPackage/kunit
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=KUnit test framework
+  DEFAULT:=n
+  DEPENDS:=@TARGET_econet
+  KCONFIG:= \
+	CONFIG_KUNIT \
+	CONFIG_KUNIT_AUTORUN_ENABLED=y \
+	CONFIG_KUNIT_DEBUGFS=y \
+	CONFIG_KUNIT_DEFAULT_ENABLED=y \
+	CONFIG_KUNIT_DEFAULT_TIMEOUT=300
+  FILES:=$(LINUX_DIR)/lib/kunit/kunit.ko
+endef
+
+define KernelPackage/kunit/description
+ The KUnit framework of the kernel. A test module runs its suites when it
+ loads and prints the result to the kernel log.
+endef
+
+$(eval $(call KernelPackage,kunit))

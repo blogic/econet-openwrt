@@ -16,6 +16,12 @@
 		clock-frequency = <200000000>;  /* 200 MHz */
 	};
 
+	i2c_clock: clock-20000000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <20000000>;
+	};
+
 	cpus: cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -60,6 +66,17 @@
 		#phy-cells = <0>;
 	};
 
+	xpon_phy: phy@1faf0000 {
+		compatible = "econet,en751221-xpon-phy";
+		reg = <0x1faf0000 0x600>;
+		resets = <&scuclk EN751221_XPON_PHY_RST>;
+		#phy-cells = <0>;
+		econet,scu = <&scuclk>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pon_pins>;
+		status = "disabled";
+	};
+
 	pcie_phy0: pcie-phy@1faf2000 {
 		compatible = "econet,en751221-pcie-gen1";
 		reg = <0x1faf2000 0x1000>;
@@ -91,11 +108,8 @@
 		resets = <&scuclk EN751221_FE_RST>,
 			 <&scuclk EN751221_FE_QDMA1_RST>,
 			 <&scuclk EN751221_FE_QDMA2_RST>,
-			 <&scuclk EN751221_GSW_RST>,
-			 <&scuclk EN751221_XPON_MAC_RST>,
-			 <&scuclk EN751221_XPON_PHY_RST>;
-		reset-names = "fe", "qdma0", "qdma1", "gsw",
-			      "xpon-mac", "xpon-phy";
+			 <&scuclk EN751221_GSW_RST>;
+		reset-names = "fe", "qdma0", "qdma1", "gsw";
 
 		econet,scu = <&scuclk>;
 
@@ -183,6 +197,17 @@
 				};
 			};
 		};
+	};
+
+	xpon: pon@1fb64000 {
+		compatible = "econet,en751221-gpon";
+		reg = <0x1fb64000 0x1000>;
+		interrupts-extended = <&ethernet 0>, <&intc 18>;
+		interrupt-names = "mac", "dying-gasp";
+		resets = <&scuclk EN751221_XPON_MAC_RST>;
+		phys = <&xpon_phy>;
+		econet,scu = <&scuclk>;
+		status = "disabled";
 	};
 
 	pciecfg: pciecfg@1fb80000 {
@@ -322,6 +347,48 @@
 		#gpio-cells = <2>;
 	};
 
+	pio: system-controller@1fbf0200 {
+		compatible = "syscon", "simple-mfd";
+		reg = <0x1fbf0200 0xc0>;
+		status = "disabled";
+
+		pinctrl: pinctrl {
+			compatible = "econet,en751221-pinctrl";
+			airoha,chip-scu = <&chip_scu>;
+
+			interrupt-parent = <&intc>;
+			interrupts = <10>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl 0 13 32>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+
+			i2c_pins: i2c-pins {
+				mux {
+					function = "pon_i2c";
+					groups = "pon_i2c";
+				};
+			};
+
+			pon_pins: pon-pins {
+				mux {
+					function = "pon";
+					groups = "pon";
+				};
+			};
+
+			pon_tx_disable_pins: pon-tx-disable-pins {
+				conf {
+					groups = "gpio16";
+					output-high;
+				};
+			};
+		};
+	};
+
 	timer_hpt: timer@1fbf0400 {
 		compatible = "econet,en751221-timer";
 		reg = <0x1fbf0400 0x100>;
@@ -329,5 +396,18 @@
 		interrupt-parent = <&intc>;
 		interrupts = <30>;
 		clocks = <&hpt_clock>;
+	};
+
+	i2c0: i2c@1fbf8000 {
+		compatible = "mediatek,mt7621-i2c";
+		reg = <0x1fbf8000 0x100>;
+		resets = <&scuclk EN751221_I2C2_RST>;
+		clocks = <&i2c_clock>;
+		clock-frequency = <100000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c_pins>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
 	};
 };

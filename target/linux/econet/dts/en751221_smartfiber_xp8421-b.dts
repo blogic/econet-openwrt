@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 /dts-v1/;
 
+#include <dt-bindings/gpio/gpio.h>
+
 #include "en751221.dtsi"
 
 / {
@@ -91,6 +93,10 @@
 				#address-cells = <1>;
 				#size-cells = <1>;
 
+				calibration_reserve_c0447: calibration@c0447 {
+					reg = <0xc0447 0xa0>;
+				};
+
 				eeprom_reserve_140000: eeprom@140000 {
 					/* MT7592 */
 					reg = <0x140000 0x200>;
@@ -109,6 +115,49 @@
 	status = "okay";
 	nvmem-cells = <&macaddr_bootloader_ff48 0>;
 	nvmem-cell-names = "mac-address";
+};
+
+&gmac1 {
+	pon-handle = <&xpon>;
+	nvmem-cells = <&macaddr_bootloader_ff48 3>;
+	nvmem-cell-names = "mac-address";
+	status = "okay";
+};
+
+&xpon {
+	nvmem-cells = <&macaddr_bootloader_ff48 3>;
+	nvmem-cell-names = "mac-address";
+	status = "okay";
+};
+
+&gpio0 {
+	status = "disabled";
+};
+
+&gpio1 {
+	status = "disabled";
+};
+
+&pio {
+	status = "okay";
+};
+
+&xpon_phy {
+	tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
+	econet,optics = <&optics>;
+	status = "okay";
+};
+
+&i2c0 {
+	pinctrl-0 = <&i2c_pins>, <&pon_tx_disable_pins>;
+	status = "okay";
+
+	optics: optics@70 {
+		compatible = "econet,en7571";
+		reg = <0x70>;
+		nvmem-cells = <&calibration_reserve_c0447>;
+		nvmem-cell-names = "calibration";
+	};
 };
 
 &pcie0 {
