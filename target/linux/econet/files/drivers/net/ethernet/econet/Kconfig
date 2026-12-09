@@ -49,4 +49,32 @@ config NET_ECONET_EN751221_ETH_KUNIT_TEST
 
 	  If unsure, say N.
 
+config NET_ECONET_EN751221_GPON
+	tristate "EcoNet EN751221 GPON MAC support"
+	depends on NET_ECONET_EN751221_ETH && PON
+	depends on HAS_IOMEM && OF
+	select CRC32
+	select GENERIC_PHY
+	select MFD_SYSCON
+	help
+	  This driver supports the GPON MAC of the EcoNet EN751221 SoC
+	  family. It runs the ONU activation of ITU-T G.984.3 and registers
+	  a PON device with the PON subsystem. The second MAC of the
+	  Ethernet driver carries its frames.
+
+config NET_ECONET_EN751221_GPON_KUNIT_TEST
+	tristate "KUnit tests for the EcoNet EN751221 GPON MAC" if !KUNIT_ALL_TESTS
+	depends on KUNIT && PON
+	depends on NET_ECONET_EN751221_GPON != y
+	depends on HAS_IOMEM
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the PLOAM engine, the GTC counters and the GEM port
+	  table of the EcoNet EN751221 GPON MAC driver. The tests run each
+	  against a fake of the hardware layer. A further test runs the PLOAM
+	  engine, the port table and the hardware layer together against a
+	  fake of the registers.
+
+	  If unsure, say N.
+
 endif # NET_VENDOR_ECONET

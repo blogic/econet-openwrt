@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/econet,en751221-gpon.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: EcoNet EN751221 GPON MAC
+
+maintainers:
+  - John Crispin <john@phrozen.org>
+
+description:
+  The GPON MAC of the EcoNet EN751221 SoC family is the transmission
+  convergence layer of an ITU-T G.984.3 ONU. It frames the upstream bursts,
+  answers the serial number and ranging requests and holds the T-CONT and
+  GEM port tables. Its frames travel through the second MAC of the frame
+  engine, which names this node in its pon-handle property.
+
+properties:
+  compatible:
+    const: econet,en751221-gpon
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    items:
+      - description:
+          The GPON MAC interrupt, which the frame engine demultiplexes
+          from its second QDMA interrupt.
+      - description: The dying gasp interrupt of the power monitor.
+
+  interrupt-names:
+    items:
+      - const: mac
+      - const: dying-gasp
+
+  resets:
+    maxItems: 1
+
+  phys:
+    maxItems: 1
+    description: The xPON PHY that carries the burst mode serial link.
+
+  econet,scu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the system control unit syscon, which holds the WAN mode
+      select and the dying gasp status.
+
+  mac-address: true
+  local-mac-address: true
+  nvmem-cells: true
+  nvmem-cell-names: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - resets
+  - phys
+  - econet,scu
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/reset/econet,en751221-scu.h>
+
+    xpon: pon@1fb64000 {
+        compatible = "econet,en751221-gpon";
+        reg = <0x1fb64000 0x1000>;
+        interrupts-extended = <&ethernet 0>, <&intc 18>;
+        interrupt-names = "mac", "dying-gasp";
+        resets = <&scuclk EN751221_XPON_MAC_RST>;
+        phys = <&xpon_phy>;
+        econet,scu = <&scuclk>;
+    };

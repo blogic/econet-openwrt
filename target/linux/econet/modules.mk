@@ -51,3 +51,20 @@ define KernelPackage/pon-optics-en7571/description
 endef
 
 $(eval $(call KernelPackage,pon-optics-en7571))
+
+define KernelPackage/en751221-gpon
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=EcoNet EN751221 GPON MAC driver
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon +kmod-en751221-eth \
+	+kmod-pon-phy-en751221
+  KCONFIG:=CONFIG_NET_ECONET_EN751221_GPON
+  FILES:=$(LINUX_DIR)/drivers/net/ethernet/econet/en751221-gpon.ko
+  AUTOLOAD:=$(call AutoProbe,en751221-gpon)
+endef
+
+define KernelPackage/en751221-gpon/description
+ The GPON MAC driver of the EcoNet EN751221 SoC family. It runs the ONU
+ activation of ITU-T G.984.3 and registers a PON device with net/pon.
+endef
+
+$(eval $(call KernelPackage,en751221-gpon))
