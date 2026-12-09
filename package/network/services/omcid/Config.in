@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 John Crispin <john@phrozen.org>
+
+menu "OLT interop departures"
+	depends on PACKAGE_omcid
+
+config OMCID_OLT_QUIRK_ADTRAN
+	bool "Adtran"
+	default y
+	help
+	  Five vendor classes. Matched at run time on the vendor ids ADTN
+	  and ADTR: the TA5K subtended IP host (ADTR only); the cardholder
+	  announcement; notifications padded with spaces and sent ahead of
+	  the response; the wait for Get All Alarms at the end of a
+	  provisioning; an ME 171 ignored while its input TPID is zero,
+	  which Huawei and Nokia ask for too.
+
+config OMCID_OLT_QUIRK_DASAN
+	bool "Dasan Zhone"
+	default y
+	help
+	  The set2default escape, which asks for a factory reset. Matched at
+	  run time on the vendor id ZNTS.
+
+config OMCID_OLT_QUIRK_HUAWEI
+	bool "Huawei"
+	default y
+	help
+	  The vendor class ME 351. Matched at run time on the vendor id
+	  HWTC: the default VLAN 1 rule on an IP host is dropped; an ME 171
+	  is ignored while its input TPID is zero, as for Adtran and Nokia.
+
+config OMCID_OLT_QUIRK_NOKIA
+	bool "Nokia"
+	default y
+	help
+	  The vendor class ME 65296. Matched at run time on the vendor id
+	  ALCL: Turbo Download; both software image slots valid; the
+	  handshake AVC on ME 65296; an ME 171 ignored while its input TPID
+	  is zero, as for Adtran and Huawei.
+
+config OMCID_OLT_QUIRK_ZTE
+	bool "ZTE, the private ME 247"
+	default y
+	help
+	  The private class and the factory reset its attribute 16 asks for.
+	  ME 247 is in the range 240 to 255 that ITU-T G.988 Table 11.2.4-1
+	  reserves for vendor-specific classes, so any vendor may use it. No
+	  vendor id gates the reset: a Set from any OLT reaches it.
+
+config OMCID_OLT_QUIRK_ZTE_TPID
+	bool "ZTE, the output TPID on an untagged rule"
+	default n
+	help
+	  A rule that matches untagged frames and copies a tag's TPID takes
+	  the output TPID of ME 171. No vendor id gates it, so it applies to
+	  every OLT.
+
+config OMCID_OLT_QUIRK_FIBERHOME
+	bool "Fiberhome, UNI numbered by the bare port"
+	default n
+	help
+	  Numbers a PPTP Ethernet UNI by its port and not by slot and port.
+	  No vendor id gates it, and no other OLT expects this numbering.
+
+config OMCID_OLT_QUIRK_UNKNOWN
+	bool "Departures no OLT is named for"
+	default n
+	help
+	  A performance monitoring Set that answers as though every attribute
+	  took, the IGMP version of ME 309 ignored, and extended notifications
+	  only after an extended create, set or MIB upload. No vendor id gates
+	  them, so they apply to every OLT.
+
+endmenu

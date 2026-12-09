@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 John Crispin <john@phrozen.org>
+
+[ -f /etc/config/udebug ] || exit 0
+[ "$(uci -q get udebug.omcid)" = "service" ] && exit 0
+
+uci -q batch <<-EOT
+	set udebug.omcid=service
+	set udebug.omcid.enabled='0'
+	set udebug.omcid.omcid_log='1'
+	set udebug.omcid.omcid_omci='1'
+	commit udebug
+EOT
+exit 0

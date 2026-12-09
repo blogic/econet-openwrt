@@ -1,0 +1,443 @@
+From 8eba27e7fd4fc8ddbcb589f52b0771bce4a1b0b3 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:26:06 +0100
+Subject: [PATCH 2/2] omcid: let Get All Alarms end the settle on an Adtran OLT
+
+The first complete service path is not always the end of a provisioning. The
+administrative state of the VEIP and the VLAN tagging operation can follow
+it, and so can further services. A pause in between would end the settle
+with a part of the MIB.
+
+The lab OLT (vendor id ADTN) ends each provisioning with Get All Alarms: in
+all 15 recorded cycles of one test run, at boot, and in the two earlier
+recordings that hold a provisioning after a MIB reset. For ADTN and ADTR the
+settle waits for this request after the first write, on top of the service
+path. ITU-T G.988 defines no such mark, so no other OLT is concerned.
+
+The request does not end the settle itself, because managed entities can
+follow it: one recording has three creates of performance monitoring after
+it. The quiet time of 1 s ends the settle, as before.
+
+If an Adtran OLT leaves the request out, the limit of 30 s after the first
+write ends the settle.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |   6 ++
+ omcid/apply/apply.c       |  23 +++++-
+ omcid/apply/apply.h       |   3 +
+ omcid/main.c              |   6 ++
+ omcid/omci/actions.c      |   2 +
+ omcid/omci/omci.h         |   2 +
+ omcid/omci/quirk.c        |   4 +
+ omcid/omci/quirk.h        |   3 +
+ omcid/test/test_core.c    |   3 +
+ omcid/test/test_runtime.c | 157 ++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 208 insertions(+), 1 deletion(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 9e7a1fb..d10edd6 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -98,6 +98,7 @@ generator wraps it in the matching `#ifdef`.
+ | `avc-before-response` | `ADTRAN` | sends queued notifications before the response |
+ | `iphost-subtended-move` | `ADTRAN`, `ADTR` only | creates the IP host 0x0203 |
+ | `uni-type-push` | `ADTRAN` | writes and announces the cardholder type |
++| `settle-alarms` | `ADTRAN` | waits for Get All Alarms at the end of a provisioning |
+ | `set2default` | `DASAN` | honors the factory reset escape |
+ | `iphost-vlan1-drop` | `HUAWEI` | drops the default VLAN 1 rule on an IP host |
+ | `veip-tagged-pass` | `HUAWEI` | passes the tagged frames of a VEIP whose ME 171 holds nothing but discards for them |
+@@ -1211,6 +1212,11 @@ A lock does not wait for the end. When the OLT locks the ONU-G or the VEIP
+ in a settle, the drop filters and the offload block come at once. A later unlock takes
+ effect at the end of the settle.
+ 
++An OLT with the vendor id `ADTN` or `ADTR` sends Get All Alarms at the end of
++its provisioning. For it the settle also waits for that request (departure
++`settle-alarms`). The quiet time still follows, because managed entities can
++come after the request. Without the request the limit of 30 s ends the settle.
++
+ The run at the end deletes what the OLT did not provision again and commits
+ the rest once. An object the OLT sends again unchanged is never taken down.
+ 
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 9797108..f1a3d18 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2651,6 +2651,16 @@ static void quiet_end(struct omcid *onu, const char *why)
+ 	apply_run(onu);
+ }
+ 
++static bool settle_complete(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++
++	if (!model_path_complete(&apply->desired))
++		return false;
++	return apply->alarms_read ||
++	       !quirk(&onu->omci.mib, QUIRK_SETTLE_ALARMS);
++}
++
+ /**
+  * quiet_cb - the OLT sent nothing for APPLY_SETTLE_QUIET_MS
+  * @priv: the daemon
+@@ -2661,7 +2671,7 @@ static void quiet_cb(void *priv)
+ {
+ 	struct omcid *onu = priv;
+ 
+-	if (onu->apply.settling && !model_path_complete(&onu->apply.desired))
++	if (onu->apply.settling && !settle_complete(onu))
+ 		return;
+ 	quiet_end(onu, "the OLT went quiet");
+ }
+@@ -2683,6 +2693,7 @@ static void settle_begin(struct omcid *onu)
+ 	struct apply *apply = &onu->apply;
+ 
+ 	apply->settling = true;
++	apply->alarms_read = false;
+ 	apply->scheds_software = 0;
+ 	apply->stats.settles++;
+ 	settle_restart(onu);
+@@ -2760,6 +2771,16 @@ void apply_activity(struct omcid *onu, bool mib_changed)
+ 		apply_schedule(onu);
+ }
+ 
++/**
++ * apply_alarms_read - note a get all alarms of the OLT
++ * @onu: the daemon
++ */
++void apply_alarms_read(struct omcid *onu)
++{
++	if (mib_mds_get(&onu->omci.mib))
++		onu->apply.alarms_read = true;
++}
++
+ /**
+  * apply_init - start the periodic audit
+  * @onu: the daemon
+diff --git a/omcid/apply/apply.h b/omcid/apply/apply.h
+index 58a207a..30d4be4 100644
+--- a/omcid/apply/apply.h
++++ b/omcid/apply/apply.h
+@@ -183,6 +183,7 @@ struct apply_limits {
+  *	   create
+  * @settling: the reconciler waits for the OLT to provision after a MIB
+  *	      reset, or after its first write since the start
++ * @alarms_read: the OLT sent a get all alarms after a write of this settle
+  * @provisioning: the OLT changed the MIB and is not quiet yet
+  * @pending: a run is scheduled
+  * @offload_blocked: the kernel took the offload block of this process
+@@ -227,6 +228,7 @@ struct apply {
+ 	bool quiet;
+ 	bool armed;
+ 	bool settling;
++	bool alarms_read;
+ 	bool provisioning;
+ 	bool pending;
+ 	bool offload_blocked;
+@@ -245,6 +247,7 @@ void apply_resume(struct omcid *onu);
+ void apply_desired_build(struct omcid *onu);
+ void apply_arm(struct omcid *onu);
+ void apply_activity(struct omcid *onu, bool mib_changed);
++void apply_alarms_read(struct omcid *onu);
+ int apply_run(struct omcid *onu);
+ int apply_audit(struct omcid *onu);
+ void apply_scheds_check(struct omcid *onu);
+diff --git a/omcid/main.c b/omcid/main.c
+index a4bc090..80d78c8 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -142,6 +142,11 @@ static void core_mib_reset(struct omci *omci)
+ 	omcid_status_event(onu, "omci.provision");
+ }
+ 
++static void core_alarms_read(struct omci *omci)
++{
++	apply_alarms_read(omci->priv);
++}
++
+ /**
+  * reboot_now - restart the system
+  * @priv: the daemon
+@@ -243,6 +248,7 @@ static struct omci_ops core_ops = {
+ 	.seed = core_seed,
+ 	.mib_changed = core_mib_changed,
+ 	.mib_reset = core_mib_reset,
++	.alarms_read = core_alarms_read,
+ 	.reboot = core_reboot,
+ 	.pm_read = omcid_pm_read,
+ 	.pm_sample = omcid_pm_sample,
+diff --git a/omcid/omci/actions.c b/omcid/omci/actions.c
+index b765b33..0252c76 100644
+--- a/omcid/omci/actions.c
++++ b/omcid/omci/actions.c
+@@ -1022,6 +1022,8 @@ static int act_get_all_alarms(struct action *action)
+ 		return count_refuse(action, OMCI_RESULT_PROCESSING_ERROR);
+ 	action->omci->alarm_seq = 0;
+ 	omci_msg_put_u16(action->reply, count);
++	if (action->omci->ops->alarms_read)
++		action->omci->ops->alarms_read(action->omci);
+ 	return OMCI_RESULT_OK;
+ }
+ 
+diff --git a/omcid/omci/omci.h b/omcid/omci/omci.h
+index f423e45..50106b4 100644
+--- a/omcid/omci/omci.h
++++ b/omcid/omci/omci.h
+@@ -136,6 +136,7 @@ struct omci_stats {
+  * @seed: fill an empty MIB with the instances the ONU creates
+  * @mib_changed: the MIB data sync counter moved
+  * @mib_reset: the OLT reset the MIB
++ * @alarms_read: the OLT sent a get all alarms
+  * @reboot: reboot the ONU; called after the response to the reboot
+  *          command is queued
+  * @factory_reset: an OLT asked the ONU to return to its factory defaults
+@@ -169,6 +170,7 @@ struct omci_ops {
+ 	void (*seed)(struct omci *omci);
+ 	void (*mib_changed)(struct omci *omci);
+ 	void (*mib_reset)(struct omci *omci);
++	void (*alarms_read)(struct omci *omci);
+ 	void (*reboot)(struct omci *omci);
+ 	bool (*factory_reset)(struct omci *omci);
+ 	int (*pm_read)(struct omci *omci, struct mib_inst *inst,
+diff --git a/omcid/omci/quirk.c b/omcid/omci/quirk.c
+index 0568127..ca2ab28 100644
+--- a/omcid/omci/quirk.c
++++ b/omcid/omci/quirk.c
+@@ -53,6 +53,10 @@ static const struct quirk_def quirk_defs[QUIRK_COUNT] = {
+ 		.name = "uni-type-push",
+ 		.vendor = { ADTRAN_BOTH },
+ 	},
++	[QUIRK_SETTLE_ALARMS] = {
++		.name = "settle-alarms",
++		.vendor = { ADTRAN_BOTH },
++	},
+ 	[QUIRK_SET2DEFAULT] = {
+ 		.name = "set2default",
+ 		.vendor = { { OLT_VENDOR_ZNTS, QUIRK_ON_DASAN } },
+diff --git a/omcid/omci/quirk.h b/omcid/omci/quirk.h
+index f34d44d..7fe7aca 100644
+--- a/omcid/omci/quirk.h
++++ b/omcid/omci/quirk.h
+@@ -85,6 +85,7 @@ struct mib;
+  *			       the response
+  * @QUIRK_IPHOST_SUBTENDED_MOVE: Adtran ADTR only; create the IP host 0x0203
+  * @QUIRK_UNI_TYPE_PUSH: Adtran; write and announce the cardholder type
++ * @QUIRK_SETTLE_ALARMS: Adtran; a provisioning ends with Get All Alarms
+  * @QUIRK_SET2DEFAULT: Dasan; honor the factory reset escape
+  * @QUIRK_IPHOST_VLAN1_DROP: Huawei; drop the default VLAN 1 rule on an IP
+  *			     host
+@@ -114,6 +115,7 @@ enum quirk {
+ 	QUIRK_AVC_BEFORE_RESPONSE,
+ 	QUIRK_IPHOST_SUBTENDED_MOVE,
+ 	QUIRK_UNI_TYPE_PUSH,
++	QUIRK_SETTLE_ALARMS,
+ 	QUIRK_SET2DEFAULT,
+ 	QUIRK_IPHOST_VLAN1_DROP,
+ 	QUIRK_VEIP_TAGGED_PASS,
+@@ -163,6 +165,7 @@ static inline bool quirk_built(enum quirk departure)
+ 	case QUIRK_AVC_BEFORE_RESPONSE:
+ 	case QUIRK_IPHOST_SUBTENDED_MOVE:
+ 	case QUIRK_UNI_TYPE_PUSH:
++	case QUIRK_SETTLE_ALARMS:
+ 		return QUIRK_BUILT(ADTRAN);
+ 	case QUIRK_SET2DEFAULT:
+ 		return QUIRK_BUILT(DASAN);
+diff --git a/omcid/test/test_core.c b/omcid/test/test_core.c
+index 76aeb1a..822be53 100644
+--- a/omcid/test/test_core.c
++++ b/omcid/test/test_core.c
+@@ -157,6 +157,9 @@ static const struct quirk_expect quirk_switches[] = {
+ 	{ QUIRK_UNI_TYPE_PUSH, "ADTN", QUIRK_ON_ADTRAN },
+ 	{ QUIRK_UNI_TYPE_PUSH, "ADTR", QUIRK_ON_ADTRAN },
+ 	{ QUIRK_UNI_TYPE_PUSH, "ZNTS", false },
++	{ QUIRK_SETTLE_ALARMS, "ADTN", QUIRK_ON_ADTRAN },
++	{ QUIRK_SETTLE_ALARMS, "ADTR", QUIRK_ON_ADTRAN },
++	{ QUIRK_SETTLE_ALARMS, "ALCL", false },
+ 	{ QUIRK_SET2DEFAULT, "ZNTS", QUIRK_ON_DASAN },
+ 	{ QUIRK_SET2DEFAULT, "ADTN", false },
+ 	{ QUIRK_IPHOST_VLAN1_DROP, "HWTC", QUIRK_ON_HUAWEI },
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 4e771c1..2726e22 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -1474,6 +1474,115 @@ static void test_settle_link_return(void)
+ 	t_stop();
+ }
+ 
++static const char *const olt_adtran[] = { "b733480a0083000080004144544e" };
++static const char *const get_alarms[] = { "b7484b0a00020000" };
++
++static void t_quiet_settling(void)
++{
++	CHECK(fake_timer_armed(onu->apply.quiet_timer));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(onu->apply.settling);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	t_closed_check(true);
++}
++
++static void t_adtran_start(enum quirk_force force)
++{
++	quirk_force(QUIRK_SETTLE_ALARMS, force);
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_replay(olt_adtran, 1);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++}
++
++static void t_adtran_stop(void)
++{
++	t_stop();
++	quirk_force(QUIRK_SETTLE_ALARMS, QUIRK_AS_BUILT);
++}
++
++static void test_settle_alarms(void)
++{
++	static const char *const after[] = {
++		"b749440a01388001",
++		"b74a440a01550902",
++		"b74b440a01550904",
++	};
++	unsigned int i;
++
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_quiet_settling();
++	t_lab_replay(get_alarms, 1);
++	t_closed_check(true);
++	CHECK(onu->apply.settling);
++	for (i = 0; i < ARRAY_SIZE(after); i++) {
++		ob_timer_cancel(onu->apply.quiet_timer);
++		t_lab_replay(after + i, 1);
++		CHECK(fake_timer_armed(onu->apply.quiet_timer));
++		CHECK_EQ(fake_timer_ms(onu->apply.quiet_timer),
++			 APPLY_SETTLE_QUIET_MS);
++		CHECK(onu->apply.settling);
++	}
++	CHECK(mib_inst_find(&onu->omci.mib, 341, 0x0904));
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(onu->apply.settling);
++	t_adtran_stop();
++}
++
++static void test_settle_alarms_early(void)
++{
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(get_alarms, 1);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_quiet_settling();
++	t_adtran_stop();
++
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	t_lab_replay(get_alarms, 1);
++	t_quiet_settling();
++	t_adtran_stop();
++}
++
++static void test_settle_alarms_lock(void)
++{
++	static const char *const lock[] = { "b736480a01000000020001" };
++
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_lab_replay(get_alarms, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	fake.n_log = 0;
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lock, 1);
++	t_settle_locked();
++	t_adtran_stop();
++}
++
++static void test_settle_alarms_missing(void)
++{
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_quiet_settling();
++	fake_timer_fire(onu->apply.cap_timer);
++	t_open_check();
++	t_adtran_stop();
++
++	t_adtran_start(QUIRK_FORCE_OFF);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	t_adtran_stop();
++}
++
+ static void test_settle_link_lost(void)
+ {
+ 	t_settle_again();
+@@ -1550,6 +1659,46 @@ static void test_change_encryption(void)
+ 	t_stop();
+ }
+ 
++static void test_settle_vendor_forgotten(void)
++{
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	CHECK(quirk(&onu->omci.mib, QUIRK_SETTLE_ALARMS));
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_olt_send(T_TCI + 5, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	CHECK_EQ(quirk_olt_vendor(&onu->omci.mib), 0);
++	CHECK(!quirk(&onu->omci.mib, QUIRK_SETTLE_ALARMS));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.settling);
++	t_open_check();
++	t_adtran_stop();
++}
++
++static void test_settle_alarms_lock_limit(void)
++{
++	static const char *const lock[] = { "c003480a01000000020001" };
++
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_lab_replay(get_alarms, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	fake.n_log = 0;
++	t_olt_send(T_TCI + 6, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lock, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(onu->apply.desired.onu_locked);
++	t_settle_locked();
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!onu->apply.settling);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	t_adtran_stop();
++}
++
+ static void test_settle_transient_lock(void)
+ {
+ 	static const char *const lock[] = { "c001480a01000000020001" };
+@@ -3892,6 +4041,14 @@ int main(void)
+ 	test_settle_veip_lock();
+ 	test_settle_link_return();
+ 	test_settle_link_lost();
++	if (quirk_built(QUIRK_SETTLE_ALARMS)) {
++		test_settle_alarms();
++		test_settle_alarms_early();
++		test_settle_alarms_lock();
++		test_settle_alarms_missing();
++		test_settle_vendor_forgotten();
++		test_settle_alarms_lock_limit();
++	}
+ 	test_settle_transient_lock();
+ 	test_settle_drop_refused();
+ 	test_settle_stale_lock();
+-- 
+2.34.1
+

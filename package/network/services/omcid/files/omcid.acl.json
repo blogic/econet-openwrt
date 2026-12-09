@@ -1,0 +1,15 @@
+{
+	"omcid": {
+		"description": "OMCI daemon status and control",
+		"read": {
+			"ubus": {
+				"omci": [ "status", "mib", "alarms", "model", "audit", "frames" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"omci": [ "log", "reprovision" ]
+			}
+		}
+	}
+}
