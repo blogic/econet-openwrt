@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# PHY drivers for EcoNet platforms
+#
+
+config PHY_ECONET_EN751221_XPON
+	tristate "EcoNet EN751221 xPON PHY Driver"
+	depends on ECONET || COMPILE_TEST
+	depends on OF
+	depends on PON
+	depends on I2C || !I2C
+	depends on PON_OPTICS_EN7571 || !PON_OPTICS_EN7571
+	select GENERIC_PHY
+	select MFD_SYSCON
+	help
+	  Say 'Y' here to add support for the xPON PHY of the EcoNet
+	  EN751221 SoC family: the digital block of the burst mode serial
+	  link and the transmitter disable line of the optical module. The
+	  PHY runs GPON. It reports the downstream synchronization and its
+	  loss to the PON MAC driver through the PON subsystem.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called phy-econet-en751221-xpon.

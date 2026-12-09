@@ -19,6 +19,23 @@ endef
 
 $(eval $(call KernelPackage,en751221-eth))
 
+define KernelPackage/pon-phy-en751221
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=EcoNet EN751221 xPON PHY
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon \
+	+PACKAGE_kmod-pon-optics-en7571:kmod-pon-optics-en7571
+  KCONFIG:=CONFIG_PHY_ECONET_EN751221_XPON
+  FILES:=$(LINUX_DIR)/drivers/phy/econet/phy-econet-en751221-xpon.ko
+  AUTOLOAD:=$(call AutoProbe,phy-econet-en751221-xpon)
+endef
+
+define KernelPackage/pon-phy-en751221/description
+ Kernel module for the xPON PHY of the EcoNet EN751221 SoC family: the
+ GPON bring-up, the transmitter disable line and the downstream state.
+endef
+
+$(eval $(call KernelPackage,pon-phy-en751221))
+
 define KernelPackage/pon-optics-en7571
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=EcoNet EN7571 laser driver

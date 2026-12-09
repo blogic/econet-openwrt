@@ -1,0 +1,32 @@
+From: John Crispin <john@phrozen.org>
+Subject: [PATCH] phy: add the EcoNet vendor directory
+
+Wire drivers/phy/econet into the build. The directory holds the xPON
+PHY driver of the EcoNet EN751221 SoC family.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ drivers/phy/Kconfig  | 1 +
+ drivers/phy/Makefile | 1 +
+ 2 files changed, 2 insertions(+)
+
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -151,6 +151,7 @@ source "drivers/phy/allwinner/Kconfig"
+ source "drivers/phy/amlogic/Kconfig"
+ source "drivers/phy/broadcom/Kconfig"
+ source "drivers/phy/cadence/Kconfig"
++source "drivers/phy/econet/Kconfig"
+ source "drivers/phy/freescale/Kconfig"
+ source "drivers/phy/hisilicon/Kconfig"
+ source "drivers/phy/ingenic/Kconfig"
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -21,6 +21,7 @@ obj-$(CONFIG_GENERIC_PHY)		+= allwinner/
+ 					   amlogic/	\
+ 					   broadcom/	\
+ 					   cadence/	\
++					   econet/	\
+ 					   freescale/	\
+ 					   hisilicon/	\
+ 					   ingenic/	\
