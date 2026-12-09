@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:28 +0100
+Subject: [PATCH] net: pon: report the encryption state of a GEM port
+
+A G-PON OLT turns the encryption of each GEM port on and off with the
+Encrypted_Port-ID message of ITU-T G.984.3 clause 9.2.3.8. The MAC
+driver holds the state and userspace cannot read it. The key ring of the
+GEM port does not tell it, because ITU-T G.988 clause 9.2.3 defines the
+key ring for G.987 systems only. An OMCI daemon needs the state for the
+encryption state attribute of the GEM port network CTP.
+
+Add the read-only attribute encrypted to the GEM port, filled by the
+optional driver callback gem_encrypted. The attribute is absent when the
+driver does not report the state. A change sends no notification.
+
+The state is not limited to G-PON. The Encryption state attribute of
+G.988 clause 9.2.3 is the current state of the encryption of the GEM
+port. In ITU-T G.9807.1 the sender decides on the encryption of each
+XGEM frame and names the key in the header (clause C.15.4.2). The key
+ring of the GEM port permits the encryption (clause C.15.5.1) and the
+ONU must hold the key. So for such a GEM port the state is both: the GEM
+port has a key ring and the MAC holds a valid key of that ring. Before
+the first key exchange such a GEM port is not encrypted, which the key
+ring alone does not tell.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 15 +++++++
+ Documentation/networking/pon.rst     | 11 ++++--
+ include/net/pon/types.h              | 14 +++++++
+ include/uapi/linux/pon.h             |  1 +
+ net/pon/pon_nl.c                     | 25 ++++++++++++
+ net/pon/tests/fixture.c              | 21 ++++++++++
+ net/pon/tests/nl.c                   | 58 ++++++++++++++++++++++++++--
+ net/pon/tests/pon_test.h             |  2 +
+ 8 files changed, 141 insertions(+), 6 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -385,6 +385,20 @@ attribute-sets:
+         type: u32
+         checks:
+           max: 1
++      -
++        name: encrypted
++        doc: |
++          1 while the MAC decrypts the downstream payload of this GEM port,
++          0 while it does not. Read-only. In the gpon mode the OLT sets the
++          state with the Encrypted_Port-ID message of ITU-T G.984.3 clause
++          9.2.3.8, so key-ring does not tell it. In the other modes each
++          XGEM frame names its key (ITU-T G.9807.1 clause C.15.4.2), so it
++          is 1 while key-ring selects a key ring and the MAC holds a valid
++          key of that ring. It is the state behind the encryption state of
++          ITU-T G.988 clause 9.2.3. It is 0 while the MAC does not carry the
++          GEM port. A change sends no notification. Absent when the driver
++          does not report it.
++        type: u32
+   -
+     name: gem-map
+     attributes:
+@@ -978,6 +992,7 @@ operations:
+             - key-ring
+             - queue
+             - no-offload
++            - encrypted
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -594,15 +594,20 @@ link starts in O7 with the transmitter off and the ONU listens for the OLT to
+ enable it.
+ 
+ ``gem-new`` selects the key ring of each GEM port, as G.988 clause 9.2.3
+-defines it. In XGS-PON the key ring alone decides whether a GEM port is
++defines it. In XGS-PON the key ring alone decides whether a GEM port can be
+ encrypted and in which direction. G.988 does not define the key ring for G-PON.
+ There the OLT turns the encryption of a Port-ID on and off with the
+ Encrypted_Port-ID message of G.984.3 clause 9.2.3.8. The state belongs to the
+ Port-ID and lasts until the activation ends, so a GEM port that is deleted and
+ created again has the state the OLT last gave its Port-ID. An OLT may write
+ the attribute all the same, so a device in the GPON mode takes every key ring,
+-reports it back and does not act on it. The unicast keys are derived and
+-rotated below and never cross this interface.
++reports it back and does not act on it. ``encrypted`` of ``gem-get``
++tells whether the MAC decrypts the downstream payload of the GEM port now. In
++XGS-PON each XGEM frame names the key of its payload (G.9807.1 clause
++C.15.4.2), so the state is that the GEM port has a key ring and the MAC holds a
++valid key of that ring. The attribute is read-only and a change sends no
++notification. It is absent when the driver does not report the state. The
++unicast keys are derived and rotated below and never cross this interface.
+ 
+ Two keys come from the management plane, because the OLT sends them over the
+ OMCI. They cross the interface only towards the kernel. ``msk-set`` hands
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -782,6 +782,20 @@ struct pon_dev_ops {
+ 	int (*gem_stats)(struct pon_dev *pdev, u16 gem_id,
+ 			 struct pon_gem_stats *stats);
+ 
++	/**
++	 * @gem_encrypted: whether the MAC decrypts the downstream payload of
++	 *		   one GEM port, optional. In the GPON mode the OLT
++	 *		   switches the encryption of each GEM port with the
++	 *		   Encrypted_Port-ID message of ITU-T G.984.3 clause
++	 *		   9.2.3.8. In the other modes each XGEM frame names its
++	 *		   key (ITU-T G.9807.1 clause C.15.4.2): the GEM port is
++	 *		   encrypted while it has a key ring and the MAC holds a
++	 *		   valid key of that ring. A GEM port the MAC does not
++	 *		   carry is not encrypted. Without it and on an error
++	 *		   the GEM port reports no state. Instance lock held.
++	 */
++	int (*gem_encrypted)(struct pon_dev *pdev, u16 gem_id,
++			     bool *encrypted);
+ 	/**
+ 	 * @fec_stats: read the whole-device FEC counters
+ 	 * The counters are continuous: a driver whose hardware clears them at
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -183,6 +183,7 @@ enum {
+ 	PON_A_GEM_KEY_RING,
+ 	PON_A_GEM_QUEUE,
+ 	PON_A_GEM_NO_OFFLOAD,
++	PON_A_GEM_ENCRYPTED,
+ 
+ 	__PON_A_GEM_MAX,
+ 	PON_A_GEM_MAX = (__PON_A_GEM_MAX - 1)
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -1626,6 +1626,29 @@ int pon_nl_gem_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 	return 0;
+ }
+ 
++/**
++ * pon_nl_gem_encrypted_put() - put the encryption state of a GEM port
++ * @pdev: the PON device
++ * @gem_id: the GEM port ID
++ * @rsp: the skb to fill
++ *
++ * The attribute is left out when the driver does not report the state.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -EMSGSIZE when the attribute does not fit.
++ */
++static int pon_nl_gem_encrypted_put(struct pon_dev *pdev, u16 gem_id,
++				    struct sk_buff *rsp)
++{
++	bool encrypted;
++
++	if (!pdev->ops->gem_encrypted ||
++	    pdev->ops->gem_encrypted(pdev, gem_id, &encrypted))
++		return 0;
++
++	return nla_put_u32(rsp, PON_A_GEM_ENCRYPTED, encrypted);
++}
++
+ /**
+  * pon_nl_gem_fill() - put one GEM port message into an skb
+  * @pdev: the PON device
+@@ -1659,6 +1682,8 @@ pon_nl_gem_fill(struct pon_dev *pdev, struct pon_gem *gem,
+ 	    nla_put_u32(rsp, PON_A_GEM_TCONT_INDEX, cfg->tcont_index))
+ 		goto err_cancel_msg;
+ 
++	if (pon_nl_gem_encrypted_put(pdev, cfg->id, rsp))
++		goto err_cancel_msg;
+ 	genlmsg_end(rsp, hdr);
+ 	return 0;
+ 
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -255,6 +255,26 @@ static int pon_test_gem_stats(struct pon_dev *pdev, u16 gem_id,
+ 	return 0;
+ }
+ 
++/**
++ * pon_test_gem_encrypted() - the gem_encrypted op of the test MAC
++ * @pdev:	PON device structure
++ * @gem_id:	the GEM port ID, unused
++ * @encrypted:	filled in with the encryption state the test set
++ *
++ * Return: 0, or the error the test set.
++ */
++static int pon_test_gem_encrypted(struct pon_dev *pdev, u16 gem_id,
++				  bool *encrypted)
++{
++	struct pon_test_ctx *ctx = pon_test_drv(pdev);
++
++	if (ctx->gem_encrypted_err)
++		return ctx->gem_encrypted_err;
++	*encrypted = ctx->gem_encrypted;
++
++	return 0;
++}
++
+ /**
+  * pon_test_fec_stats() - the fec_stats op of the test MAC
+  * @pdev:	PON device structure
+@@ -469,6 +489,7 @@ const struct pon_dev_ops pon_test_ops_full = {
+ 	.gem_add	= pon_test_gem_add,
+ 	.gem_del	= pon_test_gem_del,
+ 	.gem_stats	= pon_test_gem_stats,
++	.gem_encrypted	= pon_test_gem_encrypted,
+ 	.fec_stats	= pon_test_fec_stats,
+ 	.pcs_link	= pon_test_pcs_link,
+ 	.tc_stats	= pon_test_tc_stats,
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -2993,6 +2993,21 @@ static void pon_nl_other_netns_test(struct kunit *test)
+ 	pon_device_unlock(NULL, NULL, &info);
+ }
+ 
++/**
++ * t_gem_attrs_get() - read T_GEM_ID with gem-get
++ * @ctx:	the test context
++ * @tb:		filled in with the attributes of the reply
++ *
++ * The test fails when the request fails.
++ */
++static void t_gem_attrs_get(struct pon_test_ctx *ctx, struct nlattr **tb)
++{
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_GEM_GET);
++
++	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
++	KUNIT_ASSERT_EQ(ctx->test, t_get(ctx, skb, tb, PON_A_GEM_MAX), 0);
++}
++
+ static void pon_nl_gem_get_attrs_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3012,9 +3027,7 @@ static void pon_nl_gem_get_attrs_test(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
+ 	KUNIT_EXPECT_EQ(test, t_gem_cfg(ctx, T_GEM_ID).queue, T_GEM_QUEUE);
+ 
+-	skb = t_msg(ctx, PON_CMD_GEM_GET);
+-	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
+-	KUNIT_ASSERT_EQ(test, t_get(ctx, skb, tb, PON_A_GEM_MAX), 0);
++	t_gem_attrs_get(ctx, tb);
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_DIR]),
+ 			PON_GEM_DIR_BIDIR);
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_TCONT_INDEX]),
+@@ -3025,6 +3038,43 @@ static void pon_nl_gem_get_attrs_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_NO_OFFLOAD]), 1);
+ }
+ 
++static void pon_nl_gem_get_encrypted_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct nlattr *tb[PON_A_GEM_MAX + 1];
++
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, T_GEM_ID), 0);
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_ENCRYPTED]);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_ENCRYPTED]), 0);
++
++	ctx->gem_encrypted = true;
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_ENCRYPTED]);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_ENCRYPTED]), 1);
++
++	ctx->gem_encrypted_err = -EIO;
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_GEM_ENCRYPTED]);
++
++	ctx->gem_encrypted_err = 0;
++	pon_test_ops_set(ctx, &pon_test_ops);
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_GEM_ENCRYPTED]);
++}
++
++static void pon_nl_gem_new_encrypted_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_GEM_NEW);
++
++	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
++	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
++	t_put_u32(ctx, skb, PON_A_GEM_ENCRYPTED, 1);
++	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
++}
++
+ static void pon_nl_dev_set_disabled_enable_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4202,6 +4252,8 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_gem_map_del_ntf_test),
+ 	KUNIT_CASE(pon_nl_other_netns_test),
+ 	KUNIT_CASE(pon_nl_gem_get_attrs_test),
++	KUNIT_CASE(pon_nl_gem_get_encrypted_test),
++	KUNIT_CASE(pon_nl_gem_new_encrypted_test),
+ 	KUNIT_CASE(pon_nl_dev_set_disabled_enable_test),
+ 	KUNIT_CASE(pon_nl_omci_tx_no_pdu_test),
+ 	KUNIT_CASE(pon_nl_policy_dev_test),
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -83,6 +83,8 @@ struct pon_test_ctx {
+ 	int gem_del_err;
+ 	u64 gem_rx_frames;
+ 	int gem_stats_err;
++	bool gem_encrypted;
++	int gem_encrypted_err;
+ 	struct pon_tc_stats tc_stats;
+ 	int tc_stats_err;
+ 	u32 response_time;

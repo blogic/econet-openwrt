@@ -1,0 +1,2273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:03:08 +0100
+Subject: [PATCH] net: pon: hand the pushed VLAN tag of a GEM port to the
+ offload
+
+The OLT can ask the ONU to add a VLAN tag to the frames of a routed
+service (ITU-T G.988 clause 9.3.13). The daemon installs that rule in
+tc, which an offloaded flow does not pass, so the whole service stays in
+software.
+
+Let the daemon name the tag that an untagged frame of a GEM port leaves
+with: push-vid, push-tpid and push-pbit of gem-new, fixed at creation
+like the other attributes. pon_netdev_info_get() answers with the tags a
+flow leaves with, so that a forwarding engine can add them. An untagged
+flow on a mapper takes its GEM port from the priority of the push when
+every GEM port of the mapper has the same one.
+
+The frames of a GEM port with a push arrive with that tag. An engine
+that takes the tag off itself can accelerate their flows, but a flow
+rule names only the device, not the GEM port. Replace
+pon_netdev_offload_blocked() by pon_netdev_rx_tag_get(). It returns the
+push when exactly one bidirectional or downstream GEM port delivers to
+the device and has one. It returns 0 for untagged flows. It returns
+-EOPNOTSUPP where the old call refused or the port is not alone.
+
+A GEM port can also name flow-vid, the VLAN ID of the flows that belong
+to its service. A flow rule names the PON data interface for each
+service, so the mapper of that interface alone finds the wrong GEM port
+for a tagged service, which then stays in software. The flow resolution
+uses the VLAN ID in both directions.
+
+pon_netdev_info_get() picks the GEM port of a tagged flow of the data
+interface by its VLAN ID, through the network device that serves the GEM
+ports of that VLAN ID. The mapper of that device decides among them. A
+GEM port with a VLAN ID takes only the flows of its VLAN ID.
+
+pon_netdev_rx_tag_get() takes the flow key and fills a struct
+pon_netdev_rx_info with the tag the frames arrive with and the network
+device they arrive on. That device differs from the one the flow rule
+names when the software path hands the frames on from a gem-mapper or a
+GEM network device. The core has no caller of either function. The
+driver of a forwarding engine calls them, because only that driver binds
+a flow to hardware.
+
+pon_offload_tag_present() tells whether a GEM port has a push or a VLAN
+ID, so that gem-new drops the offloaded flows when such a port arrives.
+
+KUnit cases cover the resolution in both directions, a push on top of a
+VLAN ID, a GEM network device with a VLAN ID and the flow-vid attribute
+of gem-new and gem-get.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  56 +++
+ Documentation/networking/pon.rst     |  36 +-
+ include/net/pon/functions.h          |  10 +-
+ include/net/pon/types.h              |  62 ++-
+ include/uapi/linux/pon.h             |   4 +
+ net/pon/pon-nl-gen.c                 |  12 +-
+ net/pon/pon.h                        |  16 +
+ net/pon/pon_conduit.c                |  29 +-
+ net/pon/pon_mapper.c                 |   1 +
+ net/pon/pon_nl.c                     |  81 ++-
+ net/pon/pon_offload.c                | 464 +++++++++++++++--
+ net/pon/tests/conduit.c              | 722 +++++++++++++++++++++++++--
+ net/pon/tests/fixture.c              |  13 +
+ net/pon/tests/nl.c                   | 184 ++++++-
+ net/pon/tests/pon_test.h             |   1 +
+ 15 files changed, 1587 insertions(+), 104 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -506,6 +506,54 @@ attribute-sets:
+           GEM port. A change sends no notification. Absent when the driver
+           does not report it.
+         type: u32
++      -
++        name: push-vid
++        doc: |
++          VLAN ID of the tag that a tagging rule of the software path adds to
++          a frame of this GEM port that reaches the PON network device
++          untagged. The daemon that installs the rule sets it when the rule
++          adds one tag with a fixed VLAN ID and priority, so that a
++          forwarding engine can add the same tag. Absent means that no rule
++          adds a tag to such a frame. With flow-vid it is the tag that
++          replaces the tag of the flow.
++        type: u32
++        checks:
++          max: 4094
++      -
++        name: push-tpid
++        doc: |
++          TPID of the tag of push-vid, 0x8100 or 0x88a8. Absent means 0x8100.
++          Refused without push-vid.
++        type: u32
++        checks:
++          max: 65535
++      -
++        name: push-pbit
++        doc: |
++          Priority of the tag of push-vid. An 802.1p mapper selects the GEM
++          port of the tagged frame by it. Absent means 0. Refused without
++          push-vid.
++        type: u32
++        checks:
++          max: 7
++      -
++        name: flow-vid
++        doc: |
++          VLAN ID of the flows of the PON data interface that this GEM port
++          carries. The daemon sets it when its rules send a frame that
++          reaches the data interface with one 802.1Q tag of this VLAN ID and
++          priority 0 to the network device that serves this GEM port. That
++          device is the data interface, a gem-mapper or a GEM network
++          device. The push attributes then name the tag that this frame
++          leaves with. Without them it leaves unchanged. The same rules turn
++          a downstream frame with the leaving tag back. All GEM ports of one
++          VLAN ID are served by the same network device. While a GEM port
++          names a VLAN ID, a tagged flow of a VLAN ID that none names is not
++          offloaded. Absent means that the GEM port names no VLAN ID.
++        type: u32
++        checks:
++          min: 1
++          max: 4094
+   -
+     name: gem-map
+     attributes:
+@@ -1172,6 +1220,10 @@ operations:
+             - queue
+             - no-offload
+             - encrypted
++            - push-vid
++            - push-tpid
++            - push-pbit
++            - flow-vid
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+@@ -1196,6 +1248,10 @@ operations:
+             - key-ring
+             - queue
+             - no-offload
++            - push-vid
++            - push-tpid
++            - push-pbit
++            - flow-vid
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -424,6 +424,40 @@ created. ``offload-block-set`` covers every flow of the device and can change
+ at any time. A daemon uses it for a state that comes and goes, for example the
+ administrative lock of G.988 clause A.1.6.
+ 
++A tagging rule that adds one tag with a fixed VLAN ID and priority to an
++untagged frame needs no ``no-offload``. The daemon names the tag with
++``push-vid``, ``push-tpid`` and ``push-pbit`` when it creates the GEM port.
++``pon_netdev_info_get()`` hands it to the driver of the forwarding engine with
++the GEM port. The attributes describe what the rule does. They add no tag in
++the software path. A new tag needs a new GEM port, so its flows are dropped
++before the rule changes.
++
++The frames of such a GEM port arrive with the tag. When the port is the only
++one that arrives on its network device, ``pon_netdev_rx_tag_get()`` names the
++tag. The engine may take the flows of that device if it takes the tag off
++itself. A flow rule does not name the GEM port, so with a second port on the
++device the flows stay in software. A GEM port that only sends upstream does
++not count. Creating a GEM port drops the flows when any port has a push or a
++VLAN ID.
++
++Several services on the data interface can differ by the VLAN ID of the frames
++that the host sends, for example one untagged and one behind a VLAN device. The
++rules of the software path then send each VLAN ID to the network device that
++serves its GEM ports. The daemon names the VLAN ID with ``flow-vid`` when it
++creates such a GEM port. ``pon_netdev_info_get()`` picks the GEM port of a
++tagged flow by it. The 802.1p mapper of that network device decides among
++several. The push attributes of the port name the tag that replaces the tag of
++the flow. The frames can arrive on a gem-mapper or a GEM network device that
++hands them on to the data interface, so ``pon_netdev_rx_tag_get()`` takes the
++tag of the flow and names the arrival device with the tag on the PON.
++
++``gem-map`` is not involved: a mapper selects by the P-bit alone. While a GEM
++port names a VLAN ID, a tagged flow that no GEM port names stays in software. An
++untagged flow follows the mapper of the data interface. It stays in software
++when that gives it a GEM port with a VLAN ID. A forwarding engine whose lookup
++key holds no VLAN ID cannot tell two services apart that use the same addresses
++and ports. Its driver documents that limit.
++
+ A drop rule alone does not stop an offloaded flow. A flush alone does not
+ either: the flow table offers the flow again as long as its frames arrive. So
+ the block refuses every flow while it stands and drops those that are bound
+@@ -436,7 +470,7 @@ a daemon that crashes does not leave the offload blocked. It does not end with
+ the session: a lock is a setting in the MIB of the ONU, which outlives a loss
+ of signal. ``dev-get`` shows the block to every reader as ``offload-block``.
+ 
+-The driver of the forwarding engine asks ``pon_netdev_offload_blocked()`` for
++The driver of the forwarding engine asks ``pon_netdev_rx_tag_get()`` for
+ the device a flow arrives on and ``pon_netdev_info_get()`` for the one it
+ leaves by. Both answers can be out of date as soon as the functions return,
+ because a GEM port, a mapper rule, a channel or the block can change before the
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -93,7 +93,9 @@ int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
+ 		     void *type_data);
+ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+ 			struct pon_netdev_info *info);
+-bool pon_netdev_offload_blocked(struct net_device *dev);
++int pon_netdev_rx_tag_get(struct net_device *dev,
++			  const struct pon_flow_key *key,
++			  struct pon_netdev_rx_info *info);
+ 
+ /**
+  * netdev_uses_pon() - whether a network device belongs to a PON MAC
+@@ -149,9 +151,11 @@ static inline int pon_netdev_info_get(struct net_device *dev,
+ 	return -ENODEV;
+ }
+ 
+-static inline bool pon_netdev_offload_blocked(struct net_device *dev)
++static inline int pon_netdev_rx_tag_get(struct net_device *dev,
++					const struct pon_flow_key *key,
++					struct pon_netdev_rx_info *info)
+ {
+-	return false;
++	return -ENODEV;
+ }
+ 
+ #endif /* CONFIG_PON */
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -107,6 +107,20 @@ struct pon_tcont_cfg {
+ 	u16 alloc_id;
+ };
+ 
++#define PON_FLOW_TAGS_MAX	2
++
++/**
++ * struct pon_vlan_tag - one VLAN tag of a frame
++ * @tpid: the tag protocol identifier, in host byte order
++ * @vid: the VLAN ID
++ * @pbit: the priority
++ */
++struct pon_vlan_tag {
++	u16 tpid;
++	u16 vid;
++	u8 pbit;
++};
++
+ /**
+  * struct pon_gem_cfg - one GEM port
+  * @id: GEM port id assigned by the OLT
+@@ -126,6 +140,12 @@ struct pon_tcont_cfg {
+  * @no_offload: the frames of this GEM port are rewritten or dropped on their
+  *	way out by rules the kernel does not hold, so no flow of this GEM port
+  *	may be offloaded
++ * @push: the tag that the software path adds to a frame of this GEM port that
++ *	reaches the PON network device untagged, valid when @push_valid. With
++ *	@flow_vid it is the tag that replaces the tag of the flow
++ * @push_valid: @push carries a value
++ * @flow_vid: VLAN ID of the tagged flows of the data interface that this GEM
++ *	port carries, 0 when it names none
+  */
+ struct pon_gem_cfg {
+ 	u16 id;
+@@ -136,6 +156,9 @@ struct pon_gem_cfg {
+ 	u8 queue;
+ 	bool tcont_valid;
+ 	bool no_offload;
++	struct pon_vlan_tag push;
++	bool push_valid;
++	u16 flow_vid;
+ };
+ 
+ #define PON_MAP_PBITS	8
+@@ -165,17 +188,24 @@ struct pon_map_table {
+ };
+ 
+ /**
+- * struct pon_flow_key - what the 802.1p mapper selects a flow by
+- * @pbit: the priority of the outer VLAN tag the flow leaves with, valid
+- *	  when @pbit_valid
+- * @pbit_valid: @pbit carries a value. A flow that leaves untagged carries
+- *		none
++ * struct pon_flow_key - what a flow rule knows of the frames of a flow
++ * @pbit: the priority the 802.1p mapper selects the flow by, valid when
++ *	  @pbit_valid. It is the priority of the outer VLAN tag of a flow that
++ *	  reaches the PON network device tagged
++ * @pbit_valid: @pbit carries a value
++ * @num_tags: the number of entries in @tags, 0 for a flow that reaches the
++ *	      PON network device untagged
++ * @tags: the VLAN tags the frames reach the PON network device with, outer
++ *	  tag first. A flow table names no priority, so the priority of the
++ *	  outer one is @pbit
+  *
+  * Read from a flow rule rather than from a frame.
+  */
+ struct pon_flow_key {
+ 	u8 pbit;
+ 	bool pbit_valid;
++	u8 num_tags;
++	struct pon_vlan_tag tags[PON_FLOW_TAGS_MAX];
+ };
+ 
+ /**
+@@ -186,9 +216,12 @@ struct pon_flow_key {
+  * @gem_id: the GEM port id they ride
+  * @channel: the conduit transmit channel that GEM port's T-CONT is bound to
+  * @queue: the transmit queue within that channel
++ * @num_tags: the number of entries in @tags, 0 for frames that leave untagged
++ * @tags: the VLAN tags the frames leave with, outer tag first. A forwarding
++ *	  engine writes all of them or refuses the flow
+  *
+- * The values the transmit path stamps into a descriptor, answered for a whole
+- * flow rather than for one frame.
++ * The values the transmit path stamps into a descriptor and the tags it gives
++ * the frame, answered for a whole flow rather than for one frame.
+  */
+ struct pon_netdev_info {
+ 	struct net_device *conduit;
+@@ -196,6 +229,21 @@ struct pon_netdev_info {
+ 	u16 gem_id;
+ 	u8 channel;
+ 	u8 queue;
++	u8 num_tags;
++	struct pon_vlan_tag tags[PON_FLOW_TAGS_MAX];
++};
++
++/**
++ * struct pon_netdev_rx_info - how the frames of a flow arrive
++ * @ifindex: the PON network device that pon_dev_rx() gives them to. It
++ *	     differs from the device the flow rule names when the software path
++ *	     hands them on
++ * @tag: the VLAN tag they arrive with, valid when pon_netdev_rx_tag_get()
++ *	 returns 1
++ */
++struct pon_netdev_rx_info {
++	int ifindex;
++	struct pon_vlan_tag tag;
+ };
+ 
+ /**
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -219,6 +219,10 @@ enum {
+ 	PON_A_GEM_QUEUE,
+ 	PON_A_GEM_NO_OFFLOAD,
+ 	PON_A_GEM_ENCRYPTED,
++	PON_A_GEM_PUSH_VID,
++	PON_A_GEM_PUSH_TPID,
++	PON_A_GEM_PUSH_PBIT,
++	PON_A_GEM_FLOW_VID,
+ 
+ 	__PON_A_GEM_MAX,
+ 	PON_A_GEM_MAX = (__PON_A_GEM_MAX - 1)
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -25,6 +25,10 @@ static const struct netlink_range_validation pon_a_gem_tcont_index_range = {
+ 	.max	= 65534ULL,
+ };
+ 
++static const struct netlink_range_validation pon_a_gem_push_tpid_range = {
++	.max	= 65535ULL,
++};
++
+ static const struct netlink_range_validation pon_a_gem_map_gem_id_range = {
+ 	.min	= 1ULL,
+ 	.max	= 65534ULL,
+@@ -92,7 +96,7 @@ static const struct nla_policy pon_gem_get_dump_nl_policy[PON_A_GEM_DEV_ID + 1]
+ };
+ 
+ /* PON_CMD_GEM_NEW - do */
+-static const struct nla_policy pon_gem_new_nl_policy[PON_A_GEM_NO_OFFLOAD + 1] = {
++static const struct nla_policy pon_gem_new_nl_policy[PON_A_GEM_FLOW_VID + 1] = {
+ 	[PON_A_GEM_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[PON_A_GEM_ID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_id_range),
+ 	[PON_A_GEM_DIR] = NLA_POLICY_RANGE(NLA_U32, 1, 3),
+@@ -100,6 +104,10 @@ static const struct nla_policy pon_gem_new_nl_policy[PON_A_GEM_NO_OFFLOAD + 1] =
+ 	[PON_A_GEM_KEY_RING] = NLA_POLICY_MAX(NLA_U32, 3),
+ 	[PON_A_GEM_QUEUE] = NLA_POLICY_MAX(NLA_U32, 7),
+ 	[PON_A_GEM_NO_OFFLOAD] = NLA_POLICY_MAX(NLA_U32, 1),
++	[PON_A_GEM_PUSH_VID] = NLA_POLICY_MAX(NLA_U32, 4094),
++	[PON_A_GEM_PUSH_TPID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_push_tpid_range),
++	[PON_A_GEM_PUSH_PBIT] = NLA_POLICY_MAX(NLA_U32, 7),
++	[PON_A_GEM_FLOW_VID] = NLA_POLICY_RANGE(NLA_U32, 1, 4094),
+ };
+ 
+ /* PON_CMD_GEM_DEL - do */
+@@ -272,7 +280,7 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.doit		= pon_nl_gem_new_doit,
+ 		.post_doit	= pon_device_unlock,
+ 		.policy		= pon_gem_new_nl_policy,
+-		.maxattr	= PON_A_GEM_NO_OFFLOAD,
++		.maxattr	= PON_A_GEM_FLOW_VID,
+ 		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
+ 	},
+ 	{
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -89,6 +89,7 @@ struct pon_link_priv {
+ 
+ struct pon_tcont *pon_tcont_find(struct pon_dev *pdev, u16 index);
+ struct pon_gem *pon_gem_find(struct pon_dev *pdev, u16 gem_id);
++struct net_device *pon_gem_rx_dev(struct pon_dev *pdev, u16 gem_id);
+ int pon_gem_channel(struct pon_dev *pdev, const struct pon_gem *gem);
+ struct pon_gem_map *pon_gem_map_find(struct pon_dev *pdev,
+ 				     const struct pon_gem_map_cfg *cfg);
+@@ -204,6 +205,7 @@ void pon_conduit_flow_flush(struct pon_dev *pdev, u16 gem);
+ void pon_offload_init(struct pon_dev *pdev);
+ void pon_offload_flush_sched(struct pon_dev *pdev);
+ bool pon_offload_blocked(struct pon_dev *pdev);
++bool pon_offload_tag_present(struct pon_dev *pdev);
+ int pon_offload_block_set(struct pon_dev *pdev, u32 portid, bool on);
+ 
+ void pon_tc_rebind(struct pon_dev *pdev);
+@@ -336,4 +338,18 @@ static inline bool pon_dev_has_fec(struct pon_dev *pdev)
+ 	return pdev->pcs || pdev->ops->fec_stats;
+ }
+ 
++/**
++ * pon_vlan_tag_same() - compare two VLAN tags
++ * @one:	a VLAN tag
++ * @other:	the VLAN tag to compare it with
++ *
++ * Return: true when the TPID, the VLAN ID and the priority are equal.
++ */
++static inline bool pon_vlan_tag_same(const struct pon_vlan_tag *one,
++				     const struct pon_vlan_tag *other)
++{
++	return one->tpid == other->tpid && one->vid == other->vid &&
++	       one->pbit == other->pbit;
++}
++
+ #endif /* __PON_PON_H */
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -839,6 +839,29 @@ void pon_conduit_stats_add(struct pon_dev *pdev,
+ }
+ EXPORT_SYMBOL_GPL(pon_conduit_stats_add);
+ 
++/**
++ * pon_gem_rx_dev() - the network device that receives a GEM port's frames
++ * @pdev:	PON device structure
++ * @gem_id:	the GEM port
++ *
++ * The GEM network device of the port, else the gem-mapper network device
++ * whose rule names it, else the PON data interface.
++ *
++ * Context: Under the RCU read lock or with @pdev->lock held.
++ * Return: the network device, never NULL.
++ */
++struct net_device *pon_gem_rx_dev(struct pon_dev *pdev, u16 gem_id)
++{
++	struct net_device *dev;
++
++	dev = xa_load(&pdev->gem_netdevs, gem_id);
++	if (!dev)
++		dev = xa_load(&pdev->gem_mappers, gem_id);
++
++	return dev ?: pdev->main_netdev;
++}
++EXPORT_SYMBOL_IF_KUNIT(pon_gem_rx_dev);
++
+ /**
+  * pon_dev_rx() - hand one received frame to the core
+  * @pdev:	PON device structure
+@@ -883,11 +906,7 @@ enum pon_rx_result pon_dev_rx(struct pon_dev *pdev, struct sk_buff *skb,
+ 
+ 	rcu_read_lock();
+ 
+-	dev = xa_load(&pdev->gem_netdevs, info->gem_id);
+-	if (!dev)
+-		dev = xa_load(&pdev->gem_mappers, info->gem_id);
+-	if (!dev)
+-		dev = pdev->main_netdev;
++	dev = pon_gem_rx_dev(pdev, info->gem_id);
+ 
+ 	if (!(READ_ONCE(dev->flags) & IFF_UP)) {
+ 		dev_core_stats_rx_dropped_inc(dev);
+--- a/net/pon/pon_mapper.c
++++ b/net/pon/pon_mapper.c
+@@ -160,6 +160,7 @@ int pon_map_gem_claim(struct pon_dev *pdev, const struct pon_gem_map_cfg *cfg,
+ 	return xa_err(xa_store(&pdev->gem_mappers, cfg->gem_id, dev,
+ 			       GFP_KERNEL));
+ }
++EXPORT_SYMBOL_IF_KUNIT(pon_map_gem_claim);
+ 
+ /**
+  * pon_map_gem_release() - take a GEM port from its mapper
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -3,6 +3,7 @@
+ 
+ #include <kunit/visibility.h>
+ #include <linux/atomic.h>
++#include <linux/if_vlan.h>
+ #include <linux/limits.h>
+ #include <linux/skbuff.h>
+ #include <linux/slab.h>
+@@ -1498,7 +1499,49 @@ static bool pon_gem_cfg_same(const struct pon_gem_cfg *existing,
+ 	       existing->alloc_id == requested->alloc_id &&
+ 	       existing->key_ring == requested->key_ring &&
+ 	       existing->queue == requested->queue &&
+-	       existing->no_offload == requested->no_offload;
++	       existing->no_offload == requested->no_offload &&
++	       existing->push_valid == requested->push_valid &&
++	       pon_vlan_tag_same(&existing->push, &requested->push) &&
++	       existing->flow_vid == requested->flow_vid;
++}
++
++/**
++ * pon_nl_gem_push_get() - read the pushed VLAN tag of a gem-new request
++ * @info: the request info
++ * @cfg: the GEM port configuration to fill in
++ *
++ * Sets @cfg->push and @cfg->push_valid when the request carries a push
++ * attribute. A missing TPID reads as ETH_P_8021Q, a missing priority as 0.
++ *
++ * Return: 0, or -EINVAL when the push has no VLAN ID or its TPID is not the
++ * TPID of a VLAN tag.
++ */
++static int pon_nl_gem_push_get(const struct genl_info *info,
++			       struct pon_gem_cfg *cfg)
++{
++	struct nlattr *tpid, *pbit, *vid;
++
++	vid = info->attrs[PON_A_GEM_PUSH_VID];
++	tpid = info->attrs[PON_A_GEM_PUSH_TPID];
++	pbit = info->attrs[PON_A_GEM_PUSH_PBIT];
++	if (!vid && !tpid && !pbit)
++		return 0;
++
++	if (!vid) {
++		NL_SET_ERR_MSG(info->extack, "a push needs a VLAN ID");
++		return -EINVAL;
++	}
++
++	cfg->push.vid = nla_get_u32(vid);
++	cfg->push.tpid = nla_get_u32_default(tpid, ETH_P_8021Q);
++	cfg->push.pbit = nla_get_u32_default(pbit, 0);
++	cfg->push_valid = true;
++	if (eth_type_vlan(htons(cfg->push.tpid)))
++		return 0;
++
++	NL_SET_ERR_MSG_ATTR(info->extack, tpid, "not the TPID of a VLAN tag");
++
++	return -EINVAL;
+ }
+ 
+ /**
+@@ -1607,6 +1650,10 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 	cfg.queue = nla_get_u32_default(info->attrs[PON_A_GEM_QUEUE], 0);
+ 	cfg.no_offload = nla_get_u32_default(info->attrs[PON_A_GEM_NO_OFFLOAD],
+ 					     0);
++	cfg.flow_vid = nla_get_u32_default(info->attrs[PON_A_GEM_FLOW_VID], 0);
++	err = pon_nl_gem_push_get(info, &cfg);
++	if (err)
++		return err;
+ 
+ 	if (cfg.tcont_valid) {
+ 		struct pon_tcont *tcont;
+@@ -1648,7 +1695,7 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 
+ 	gem->cfg = cfg;
+ 	list_add_tail(&gem->list, &pdev->gems);
+-	if (cfg.no_offload)
++	if (cfg.no_offload || pon_offload_tag_present(pdev))
+ 		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 	pon_nl_obj_gen_inc();
+ 	pon_dev_carrier_update(pdev);
+@@ -1734,6 +1781,29 @@ static int pon_nl_gem_encrypted_put(struct pon_dev *pdev, u16 gem_id,
+ 	return nla_put_u32(rsp, PON_A_GEM_ENCRYPTED, encrypted);
+ }
+ 
++/**
++ * pon_nl_gem_push_put() - put the pushed VLAN tag of a GEM port into an skb
++ * @cfg: the GEM port configuration
++ * @rsp: the skb to fill
++ *
++ * Puts nothing when the GEM port has no push.
++ *
++ * Return: 0, or -EMSGSIZE when the attributes do not fit.
++ */
++static int pon_nl_gem_push_put(const struct pon_gem_cfg *cfg,
++			       struct sk_buff *rsp)
++{
++	if (!cfg->push_valid)
++		return 0;
++
++	if (nla_put_u32(rsp, PON_A_GEM_PUSH_TPID, cfg->push.tpid) ||
++	    nla_put_u32(rsp, PON_A_GEM_PUSH_VID, cfg->push.vid) ||
++	    nla_put_u32(rsp, PON_A_GEM_PUSH_PBIT, cfg->push.pbit))
++		return -EMSGSIZE;
++
++	return 0;
++}
++
+ /**
+  * pon_nl_gem_fill() - put one GEM port message into an skb
+  * @pdev: the PON device
+@@ -1767,7 +1837,12 @@ pon_nl_gem_fill(struct pon_dev *pdev, struct pon_gem *gem,
+ 	    nla_put_u32(rsp, PON_A_GEM_TCONT_INDEX, cfg->tcont_index))
+ 		goto err_cancel_msg;
+ 
+-	if (pon_nl_gem_encrypted_put(pdev, cfg->id, rsp))
++	if (cfg->flow_vid &&
++	    nla_put_u32(rsp, PON_A_GEM_FLOW_VID, cfg->flow_vid))
++		goto err_cancel_msg;
++
++	if (pon_nl_gem_encrypted_put(pdev, cfg->id, rsp) ||
++	    pon_nl_gem_push_put(cfg, rsp))
+ 		goto err_cancel_msg;
+ 	genlmsg_end(rsp, hdr);
+ 	return 0;
+--- a/net/pon/pon_offload.c
++++ b/net/pon/pon_offload.c
+@@ -136,25 +136,202 @@ static void pon_offload_dev_unlock(struct pon_dev *pdev)
+ 	pon_dev_put(pdev);
+ }
+ 
++/**
++ * pon_offload_map_push() - the push that every GEM port of a mapper shares
++ * @pdev:	PON device structure
++ * @table:	the map table of the mapper
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: the pushed tag of the GEM ports that @table names, or NULL when
++ * @table names none, when one of them is gone or has no push, or when two
++ * of them push different tags.
++ */
++static const struct pon_vlan_tag *
++pon_offload_map_push(struct pon_dev *pdev, const struct pon_map_table *table)
++{
++	const struct pon_vlan_tag *push = NULL;
++	struct pon_gem *gem;
++	unsigned int pbit;
++
++	for (pbit = 0; pbit < PON_MAP_PBITS; pbit++) {
++		if (!table->gem[pbit])
++			continue;
++
++		gem = pon_gem_find(pdev, table->gem[pbit]);
++		if (!gem || !gem->cfg.push_valid)
++			return NULL;
++		if (push && !pon_vlan_tag_same(push, &gem->cfg.push))
++			return NULL;
++		push = &gem->cfg.push;
++	}
++
++	return push;
++}
++
++/**
++ * pon_offload_vid_present() - whether a GEM port of an instance names a VLAN ID
++ * @pdev:	PON device structure
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true when a GEM port of @pdev has a flow VLAN ID.
++ */
++static bool pon_offload_vid_present(struct pon_dev *pdev)
++{
++	const struct pon_gem *gem;
++
++	list_for_each_entry(gem, &pdev->gems, list)
++		if (gem->cfg.flow_vid)
++			return true;
++
++	return false;
++}
++
++/**
++ * pon_offload_key_vid() - the VLAN ID that names the GEM ports of a flow
++ * @key:	what the flow rule knows of the frames
++ *
++ * Return: the VLAN ID, or 0 for a flow without exactly one 802.1Q tag.
++ */
++static u16 pon_offload_key_vid(const struct pon_flow_key *key)
++{
++	if (key->num_tags != 1 || key->tags[0].tpid != ETH_P_8021Q)
++		return 0;
++
++	return key->tags[0].vid;
++}
++
++/**
++ * pon_offload_vid_tag() - the tag of the frames of a GEM port with a VLAN ID
++ * @cfg:	the GEM port, which names a VLAN ID
++ *
++ * Return: the push of the GEM port, or the tag of its flows without one.
++ */
++static struct pon_vlan_tag pon_offload_vid_tag(const struct pon_gem_cfg *cfg)
++{
++	struct pon_vlan_tag tag = {
++		.tpid = ETH_P_8021Q,
++		.vid = cfg->flow_vid,
++	};
++
++	return cfg->push_valid ? cfg->push : tag;
++}
++
++/**
++ * pon_offload_vid_dev() - the network device that serves a named VLAN ID
++ * @pdev:	PON device structure
++ * @key:	what the flow rule knows of the frames
++ * @tag:	filled in with the tag of the frames on the PON on success
++ *
++ * The rules of the software path give the frames of one VLAN ID to one
++ * network device and change their tag in one way. GEM ports that contradict
++ * each other leave the answer open.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: the network device, or NULL when no GEM port names the VLAN ID of
++ * the flow or when its GEM ports differ in the device or in the tag.
++ */
++static struct net_device *pon_offload_vid_dev(struct pon_dev *pdev,
++					      const struct pon_flow_key *key,
++					      struct pon_vlan_tag *tag)
++{
++	u16 vid = pon_offload_key_vid(key);
++	struct net_device *found = NULL;
++	struct pon_vlan_tag gem_tag;
++	struct net_device *dev;
++	struct pon_gem *gem;
++
++	if (!vid)
++		return NULL;
++
++	list_for_each_entry(gem, &pdev->gems, list) {
++		if (gem->cfg.flow_vid != vid)
++			continue;
++
++		dev = pon_gem_rx_dev(pdev, gem->cfg.id);
++		gem_tag = pon_offload_vid_tag(&gem->cfg);
++		if (!found) {
++			found = dev;
++			*tag = gem_tag;
++		}
++		if (dev != found || !pon_vlan_tag_same(&gem_tag, tag))
++			return NULL;
++	}
++
++	return found;
++}
++
++/**
++ * pon_offload_vid_gem_id() - the GEM port a flow of a named VLAN ID rides
++ * @pdev:	PON device structure
++ * @key:	what the flow rule knows of the frames
++ * @gem_id:	filled in with the GEM port id on success
++ *
++ * The rules of the software path change the tag before the mapper sees the
++ * frame. So the priority of the tag on the PON picks the GEM port. The VLAN ID
++ * of a GEM port covers the frames of priority 0 alone.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -EOPNOTSUPP when no GEM port names the flow, -ENODEV when the
++ * network device of the VLAN ID has no mapper, or -ENOENT when the mapper
++ * gives the flow no GEM port.
++ */
++static int pon_offload_vid_gem_id(struct pon_dev *pdev,
++				  const struct pon_flow_key *key, u16 *gem_id)
++{
++	const struct pon_map_table *table;
++	struct pon_flow_key leaving = {
++		.pbit_valid = true,
++	};
++	struct pon_vlan_tag tag;
++	struct net_device *dev;
++
++	if (!key->pbit_valid || key->pbit)
++		return -EOPNOTSUPP;
++
++	dev = pon_offload_vid_dev(pdev, key, &tag);
++	if (!dev)
++		return -EOPNOTSUPP;
++
++	if (!pon_gem_netdev_id(dev, gem_id))
++		return 0;
++
++	table = pon_map_table_of(pdev, dev);
++	if (!table)
++		return -ENODEV;
++
++	leaving.pbit = tag.pbit;
++
++	return pon_map_table_flow_gem(table, &leaving, gem_id);
++}
++
+ /**
+  * pon_offload_gem_id() - the GEM port a flow leaving a PON device rides
+  * @pdev:	PON device structure
+  * @dev:	a PON network device of @pdev
+- * @key:	the flow as the 802.1p mapper selects it, or NULL
++ * @key:	what the flow rule knows of the frames, or NULL
+  * @gem_id:	filled in with the GEM port id on success
+  *
+  * A GEM network device names its GEM port. The data interface and a
+  * gem-mapper network device do not: their mapper picks the GEM port of each
+- * frame, so it picks the GEM port of a flow leaving them too.
++ * frame, so it picks the GEM port of a flow leaving them too. The software
++ * path adds the pushed tag before the mapper sees the frame. So an untagged
++ * flow takes the priority of the push when every GEM port of the mapper has
++ * the same one.
++ *
++ * Once a GEM port names a VLAN ID, the VLAN ID of a tagged flow of the data
++ * interface picks the network device whose mapper decides.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, -ENODEV when @dev is no PON link of @pdev, -EOPNOTSUPP when
+- * there is no @key, or -ENOENT when the mapper gives the flow no GEM port.
++ * there is no @key or no GEM port names its VLAN ID, or -ENOENT when the
++ * mapper gives the flow no GEM port.
+  */
+ static int pon_offload_gem_id(struct pon_dev *pdev, struct net_device *dev,
+ 			      const struct pon_flow_key *key, u16 *gem_id)
+ {
+ 	const struct pon_map_table *table;
++	const struct pon_vlan_tag *push;
++	struct pon_flow_key pushed = {};
+ 
+ 	if (!pon_gem_netdev_id(dev, gem_id))
+ 		return 0;
+@@ -166,15 +343,77 @@ static int pon_offload_gem_id(struct pon_dev *pdev, struct net_device *dev,
+ 	if (!key)
+ 		return -EOPNOTSUPP;
+ 
+-	return pon_map_table_flow_gem(table, key, gem_id);
++	if (key->num_tags && dev == pdev->main_netdev &&
++	    pon_offload_vid_present(pdev))
++		return pon_offload_vid_gem_id(pdev, key, gem_id);
++
++	push = key->num_tags ? NULL : pon_offload_map_push(pdev, table);
++	if (!push)
++		return pon_map_table_flow_gem(table, key, gem_id);
++
++	pushed.pbit = push->pbit;
++	pushed.pbit_valid = true;
++
++	return pon_map_table_flow_gem(table, &pushed, gem_id);
++}
++
++/**
++ * pon_offload_tags_get() - the VLAN tags a flow leaves a GEM port with
++ * @pdev:	PON device structure
++ * @dev:	the PON network device the flow leaves by
++ * @gem:	the GEM port the flow rides
++ * @key:	what the flow rule knows of the frames, or NULL
++ * @info:	the answer, whose tags are filled in
++ *
++ * A GEM port with a VLAN ID takes only the tagged flows of the data interface
++ * with that VLAN ID. They leave with the push of @gem, or with their own tag
++ * when @gem has no push. Otherwise an untagged flow leaves with the push of
++ * @gem, or untagged when @gem has no push. A flow with one tag leaves with
++ * that tag and the priority of @key.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -EOPNOTSUPP when nothing names every tag of the flow: a flow
++ * that @gem with a VLAN ID does not take, or a tagged flow when @gem has a
++ * push, when @key has no priority or when the flow has more than one tag.
++ */
++static int pon_offload_tags_get(struct pon_dev *pdev,
++				const struct net_device *dev,
++				const struct pon_gem *gem,
++				const struct pon_flow_key *key,
++				struct pon_netdev_info *info)
++{
++	info->num_tags = 0;
++	if (gem->cfg.flow_vid) {
++		if (!key || dev != pdev->main_netdev ||
++		    pon_offload_key_vid(key) != gem->cfg.flow_vid)
++			return -EOPNOTSUPP;
++
++		info->tags[info->num_tags++] = pon_offload_vid_tag(&gem->cfg);
++		return 0;
++	}
++
++	if (!key || !key->num_tags) {
++		if (gem->cfg.push_valid)
++			info->tags[info->num_tags++] = gem->cfg.push;
++		return 0;
++	}
++
++	if (gem->cfg.push_valid || !key->pbit_valid || key->num_tags > 1)
++		return -EOPNOTSUPP;
++
++	info->tags[0] = key->tags[0];
++	info->tags[0].pbit = key->pbit;
++	info->num_tags = 1;
++
++	return 0;
+ }
+ 
+ /**
+  * pon_netdev_info_get() - where an offloaded flow leaving a PON device goes
+  * @dev:	a PON network device: the data interface, a GEM interface or a
+  *		gem-mapper interface
+- * @key:	the flow as the 802.1p mapper selects it, needed only for a
+- *		mapper, where nothing else names the GEM port
++ * @key:	what the flow rule knows of the frames. A mapper needs it, where
++ *		nothing else names the GEM port. NULL means an untagged flow
+  * @info:	filled in on success and released with pon_netdev_info_put()
+  *
+  * A forwarding engine that binds a flow to hardware needs what the transmit
+@@ -183,9 +422,17 @@ static int pon_offload_gem_id(struct pon_dev *pdev, struct net_device *dev,
+  * from the same mapper the transmit path uses is what keeps an accelerated
+  * flow on the GEM port its own frames take.
+  *
++ * It also needs the VLAN tags the frames leave with. An untagged flow leaves
++ * with the push of the GEM port, if it has one. A flow with one tag of a known
++ * priority leaves unchanged by a GEM port without a push. Once a GEM port names
++ * the VLAN ID of its flows, a tagged flow of the data interface is resolved by
++ * its VLAN ID alone. Every other tagged flow is refused, because nothing names
++ * all of its tags.
++ *
+  * Return: 0, -ENODEV when @dev is not a PON network device, -EOPNOTSUPP
+  * without a key for a mapper, while pon_offload_block_set() keeps the flows
+- * in software or when the GEM port refuses to be offloaded, -ENOENT when no
++ * in software, when the GEM port refuses to be offloaded or when the tags of
++ * the flow are not known, -ENOENT when no
+  * rule takes it or the GEM port is gone, -ENOLINK while that GEM port has no
+  * transmit channel, or -ENETDOWN outside O5 or without a conduit.
+  */
+@@ -222,6 +469,10 @@ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+ 		goto out;
+ 	}
+ 
++	ret = pon_offload_tags_get(pdev, dev, gem, key, info);
++	if (ret)
++		goto out;
++
+ 	ret = pon_gem_channel(pdev, gem);
+ 	if (ret < 0)
+ 		goto out;
+@@ -244,79 +495,192 @@ out:
+ EXPORT_SYMBOL_GPL(pon_netdev_info_get);
+ 
+ /**
+- * pon_offload_map_blocked() - whether a mapper reaches a blocked port
++ * pon_offload_tag_present() - whether a GEM port of an instance names a tag
+  * @pdev:	PON device structure
+- * @ifindex:	the gem-mapper network device, 0 for the data interface
++ *
++ * A new GEM port can join the device a port with a push or a VLAN ID arrives
++ * on. It can also contradict another port of the same VLAN ID. The functions
++ * that answer for a flow then refuse the flows they accepted before.
+  *
+  * Context: Called with @pdev->lock held.
+- * Return: true when a rule of the mapper names a GEM port that refuses to be
+- * offloaded.
++ * Return: true when a GEM port of @pdev has a push or a VLAN ID.
+  */
+-static bool pon_offload_map_blocked(struct pon_dev *pdev, u32 ifindex)
++bool pon_offload_tag_present(struct pon_dev *pdev)
+ {
+-	struct pon_gem_map *map;
+-	struct pon_gem *gem;
++	const struct pon_gem *gem;
+ 
+-	list_for_each_entry(map, &pdev->gem_maps, list) {
+-		if (map->cfg.ifindex != ifindex)
+-			continue;
+-		gem = pon_gem_find(pdev, map->cfg.gem_id);
+-		if (gem && gem->cfg.no_offload)
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(gem, &pdev->gems, list)
++		if (gem->cfg.push_valid || gem->cfg.flow_vid)
+ 			return true;
+-	}
+ 
+ 	return false;
+ }
+ 
+ /**
+- * pon_netdev_offload_blocked() - whether a device's flows must stay in software
++ * pon_offload_rx_push() - the one GEM port with a push that arrives on a device
++ * @pdev:	PON device structure
++ * @dev:	a PON network device of @pdev
++ * @vid:	the VLAN ID that every port arriving on @dev names, 0 for none
++ * @push:	set to that GEM port, NULL when no port with a push arrives
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -EOPNOTSUPP when a port arriving on @dev refuses to be
++ * offloaded or names another VLAN ID. Also -EOPNOTSUPP when a port with a
++ * push and without a VLAN ID shares @dev with another port.
++ */
++static int pon_offload_rx_push(struct pon_dev *pdev, struct net_device *dev,
++			       u16 vid, const struct pon_gem **push)
++{
++	const struct pon_gem *gem;
++	unsigned int ports = 0;
++
++	*push = NULL;
++	list_for_each_entry(gem, &pdev->gems, list) {
++		if (gem->cfg.dir == PON_GEM_DIR_UPSTREAM ||
++		    pon_gem_rx_dev(pdev, gem->cfg.id) != dev)
++			continue;
++		if (gem->cfg.no_offload || gem->cfg.flow_vid != vid)
++			return -EOPNOTSUPP;
++		if (gem->cfg.push_valid)
++			*push = gem;
++		ports++;
++	}
++
++	return !vid && *push && ports > 1 ? -EOPNOTSUPP : 0;
++}
++
++/**
++ * pon_offload_rx_untagged() - how the untagged flows of a device arrive
++ * @pdev:	PON device structure
++ * @dev:	a PON network device of @pdev
++ * @info:	filled in with the tag when this returns 1
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0 without a tag, 1 with @info->tag, or -EOPNOTSUPP.
++ */
++static int pon_offload_rx_untagged(struct pon_dev *pdev,
++				   struct net_device *dev,
++				   struct pon_netdev_rx_info *info)
++{
++	const struct pon_gem *push;
++	int ret;
++
++	ret = pon_offload_rx_push(pdev, dev, 0, &push);
++	if (ret || !push)
++		return ret;
++
++	info->tag = push->cfg.push;
++
++	return 1;
++}
++
++/**
++ * pon_offload_rx_tagged() - how the tagged flows of a device arrive
++ * @pdev:	PON device structure
++ * @dev:	a PON network device of @pdev
++ * @key:	what the flow rule knows of the frames, with a tag
++ * @info:	filled in when this returns 1
++ *
++ * Without a GEM port that names a VLAN ID the software path changes no tagged
++ * frame, so the frames arrive as the flow rule names them.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 1 with the tag in @info->tag, or -EOPNOTSUPP.
++ */
++static int pon_offload_rx_tagged(struct pon_dev *pdev, struct net_device *dev,
++				 const struct pon_flow_key *key,
++				 struct pon_netdev_rx_info *info)
++{
++	const struct pon_gem *push;
++	int ret;
++
++	if (dev == pdev->main_netdev && pon_offload_vid_present(pdev)) {
++		dev = pon_offload_vid_dev(pdev, key, &info->tag);
++		if (!dev)
++			return -EOPNOTSUPP;
++
++		info->ifindex = dev->ifindex;
++		ret = pon_offload_rx_push(pdev, dev, pon_offload_key_vid(key),
++					  &push);
++
++		return ret ? : 1;
++	}
++
++	if (key->num_tags > 1)
++		return -EOPNOTSUPP;
++
++	ret = pon_offload_rx_push(pdev, dev, 0, &push);
++	if (ret || push)
++		return -EOPNOTSUPP;
++
++	info->tag = key->tags[0];
++
++	return 1;
++}
++
++/**
++ * pon_netdev_rx_tag_get() - the tag of the frames that arrive on a device
+  * @dev: a PON network device: the data interface, a GEM interface or a
+  *	 gem-mapper interface
++ * @key: what the flow rule knows of the frames that the software path gives to
++ *	 @dev. The priority is not looked at. NULL means an untagged flow
++ * @info: filled in with the device that the frames arrive on when this returns
++ *	 0 or 1. The tag of the frames is filled in when it returns 1
++ *
++ * A GEM port whose frames the software path rewrites or drops is marked
++ * no-offload, because a forwarding engine sees neither the rewrite nor the
++ * drop. The frames of a GEM port with a push arrive with that tag and the
++ * software path takes it off. An engine that takes the tag off itself can
++ * accelerate them.
+  *
+- * A GEM port whose frames the software path rewrites or drops may not be
+- * accelerated, because a forwarding engine sees neither the rewrite nor the
+- * drop. A GEM network device names one port, so the answer is that port's.
++ * A flow rule does not record the GEM port a frame arrived on, so the answer
++ * covers every port whose frames arrive on one device. pon_gem_rx_dev() names
++ * that device for each port: a port with a GEM network device arrives there, a
++ * port that no mapper rule names arrives on the data interface. A port with
++ * a push names the tag only when it is the only port arriving on its device. A
++ * port that only sends upstream does not count.
+  *
+- * A mapper carries several ports. A flow rule does not record which one a
+- * frame arrived on, so the answer covers every port the rules of its mapper
+- * reach and only those. A port that no rule names is reached through its
+- * own network device. It is that device's answer rather than this one's.
++ * A tagged flow of the data interface arrives on the device whose GEM ports
++ * name its VLAN ID. That can be a gem-mapper or a GEM network device, from
++ * which the software path hands the frames on. While no GEM port names a VLAN
++ * ID, a flow with one tag arrives on @dev with that tag.
+  *
+  * While pon_offload_block_set() keeps the flows in software, the answer is
+- * true for every PON network device of the instance.
++ * -EOPNOTSUPP for every PON network device of the instance.
+  *
+  * Ask this of the device a flow arrives on. For the device it leaves by,
+  * pon_netdev_info_get() answers for one port.
+  *
+- * Return: true when a forwarding engine must not take flows of @dev.
++ * Return: 0 when the flow arrives untagged and may be accelerated, 1 when it
++ * arrives with @info->tag and may be accelerated once that is taken off,
++ * -EOPNOTSUPP when it must stay in software, or -ENODEV when @dev is not a
++ * PON network device.
+  */
+-bool pon_netdev_offload_blocked(struct net_device *dev)
++int pon_netdev_rx_tag_get(struct net_device *dev,
++			  const struct pon_flow_key *key,
++			  struct pon_netdev_rx_info *info)
+ {
+ 	struct pon_dev *pdev;
+-	struct pon_gem *gem;
+-	bool blocked;
+-	u32 ifindex;
+ 	u16 gem_id;
++	int ret;
+ 
+ 	pdev = pon_offload_dev_lock(dev);
+ 	if (!pdev)
+-		return false;
+-
+-	blocked = pon_offload_blocked(pdev);
+-	if (blocked)
+-		goto out;
+-
+-	if (!pon_gem_netdev_id(dev, &gem_id)) {
+-		gem = pon_gem_find(pdev, gem_id);
+-		blocked = gem && gem->cfg.no_offload;
+-	} else if (pon_map_table_of(pdev, dev)) {
+-		ifindex = dev == pdev->main_netdev ? 0 : dev->ifindex;
+-		blocked = pon_offload_map_blocked(pdev, ifindex);
+-	}
++		return -ENODEV;
+ 
+-out:
++	info->ifindex = dev->ifindex;
++	if (pon_gem_netdev_id(dev, &gem_id) && !pon_map_table_of(pdev, dev))
++		ret = -ENODEV;
++	else if (pon_offload_blocked(pdev))
++		ret = -EOPNOTSUPP;
++	else if (key && key->num_tags)
++		ret = pon_offload_rx_tagged(pdev, dev, key, info);
++	else
++		ret = pon_offload_rx_untagged(pdev, dev, info);
+ 	pon_offload_dev_unlock(pdev);
+ 
+-	return blocked;
++	return ret;
+ }
+-EXPORT_SYMBOL_GPL(pon_netdev_offload_blocked);
++EXPORT_SYMBOL_GPL(pon_netdev_rx_tag_get);
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -31,6 +31,9 @@
+ #define T_ETS_HANDLE_NEW	0xd0000
+ #define T_GEM_QUEUE		5
+ #define T_KEY_PBIT		3
++#define T_PUSH_VID		60
++#define T_PUSH_PBIT		6
++#define T_KEY_VID		100
+ #define T_FLOW_BLOCK_UNKNOWN						\
+ 	((enum flow_block_command)(FLOW_BLOCK_UNBIND + 1))
+ 
+@@ -1847,7 +1850,7 @@ static void pon_offload_blocked_plain_test(struct kunit *test)
+ 	dev = pon_test_netdev_create();
+ 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+ 
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(dev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(dev), -ENODEV);
+ 
+ 	pon_test_netdev_destroy(dev);
+ }
+@@ -1877,14 +1880,14 @@ static void pon_offload_blocked_gem_test(struct kunit *test)
+ 	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
+ 	dev = pon_test_gem_link_new(test, T_GEM_ID);
+ 
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(dev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(dev), 0);
+ 
+ 	t_gem_no_offload_set(ctx, gem, true);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(dev));
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(dev), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
+ 
+ 	t_gem_no_offload_set(ctx, gem, false);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(dev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(dev), 0);
+ }
+ 
+ static void pon_offload_blocked_main_test(struct kunit *test)
+@@ -1895,18 +1898,55 @@ static void pon_offload_blocked_main_test(struct kunit *test)
+ 	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
+ 	gem = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
+ 			       T_TCONT_ALLOC_ID);
+-	t_gem_no_offload_set(ctx, gem, true);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
+-
+ 	pon_test_gem_map_new(test, T_GEM_ID, 0);
+ 	pon_test_gem_map_new(test, T_GEM_ID + 2, 1);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
+-
+ 	pon_test_gem_map_new(test, T_GEM_ID + 1, 2);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
++
++	t_gem_no_offload_set(ctx, gem, true);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ 
+ 	t_gem_no_offload_set(ctx, gem, false);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
++}
++
++static void pon_offload_blocked_unmapped_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++	struct pon_gem *gem;
++
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	t_gem_no_offload_set(ctx, gem, true);
++	KUNIT_EXPECT_PTR_EQ(test, pon_gem_rx_dev(ctx->pdev, T_GEM_ID),
++			    ctx->netdev);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
++
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++	KUNIT_EXPECT_PTR_EQ(test, pon_gem_rx_dev(ctx->pdev, T_GEM_ID), dev);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(dev), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
++}
++
++/**
++ * t_gem_map_claim() - claim a GEM port for a gem-map rule
++ * @ctx:	the test context
++ * @cfg:	the rule
++ *
++ * Expects pon_map_gem_claim() to succeed.
++ *
++ * Context: Takes @ctx->pdev->lock.
++ */
++static void t_gem_map_claim(struct pon_test_ctx *ctx,
++			    const struct pon_gem_map_cfg *cfg)
++{
++	int err;
++
++	mutex_lock(&ctx->pdev->lock);
++	err = pon_map_gem_claim(ctx->pdev, cfg, NULL);
++	mutex_unlock(&ctx->pdev->lock);
++
++	KUNIT_EXPECT_EQ(ctx->test, err, 0);
+ }
+ 
+ static void pon_offload_blocked_mapper_test(struct kunit *test)
+@@ -1923,18 +1963,17 @@ static void pon_offload_blocked_mapper_test(struct kunit *test)
+ 			       T_TCONT_ALLOC_ID);
+ 	t_gem_no_offload_set(ctx, gem, true);
+ 	mapper = pon_test_mapper_link_new(test);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(mapper));
+-
+-	pon_test_gem_map_new(test, T_GEM_ID + 1, 0);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(mapper));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(mapper), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ 
+ 	cfg.ifindex = mapper->ifindex;
+ 	pon_test_gem_map_add(test, &cfg);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(mapper));
++	t_gem_map_claim(ctx, &cfg);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(mapper), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
+ 
+ 	t_gem_no_offload_set(ctx, gem, false);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(mapper));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(mapper), 0);
+ }
+ 
+ static void pon_offload_blocked_unregister_test(struct kunit *test)
+@@ -1945,10 +1984,10 @@ static void pon_offload_blocked_unregister_test(struct kunit *test)
+ 	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
+ 	t_gem_no_offload_set(ctx, gem, true);
+ 	pon_test_gem_map_new(test, T_GEM_ID, 0);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ 
+ 	pon_test_unregister(ctx);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -ENODEV);
+ }
+ 
+ static void pon_offload_info_plain_test(struct kunit *test)
+@@ -2109,6 +2148,613 @@ static void pon_offload_info_mapper_test(struct kunit *test)
+ 		pon_netdev_info_put(&info);
+ }
+ 
++/**
++ * t_gem_push_set() - give a GEM port a pushed 802.1Q tag
++ * @ctx:	the test context
++ * @gem:	the GEM port
++ * @vid:	the VLAN ID of the tag, whose priority is T_PUSH_PBIT
++ *
++ * Context: Takes @ctx->pdev->lock.
++ */
++static void t_gem_push_set(struct pon_test_ctx *ctx, struct pon_gem *gem,
++			   u16 vid)
++{
++	mutex_lock(&ctx->pdev->lock);
++	gem->cfg.push.tpid = ETH_P_8021Q;
++	gem->cfg.push.vid = vid;
++	gem->cfg.push.pbit = T_PUSH_PBIT;
++	gem->cfg.push_valid = true;
++	mutex_unlock(&ctx->pdev->lock);
++}
++
++/**
++ * t_offload_link_up() - prepare an active device for the offload tests
++ * @test:	the test
++ *
++ * Activates the device, pairs a conduit, adds the test T-CONT and binds
++ * its alloc-id.
++ */
++static void t_offload_link_up(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_activate(ctx);
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_bind(ctx, T_TCONT_ALLOC_ID);
++}
++
++/**
++ * t_info_get() - ask pon_netdev_info_get() and release the answer
++ * @dev:	a network device
++ * @key:	what the flow rule knows of the frames, or NULL
++ * @info:	filled in on success, its reference already released
++ *
++ * Return: what pon_netdev_info_get() answered.
++ */
++static int t_info_get(struct net_device *dev, const struct pon_flow_key *key,
++		      struct pon_netdev_info *info)
++{
++	int err = pon_netdev_info_get(dev, key, info);
++
++	if (!err)
++		pon_netdev_info_put(info);
++
++	return err;
++}
++
++/**
++ * t_tag_expect() - check that an answer names one VLAN tag
++ * @test:	the test
++ * @info:	the answer of pon_netdev_info_get()
++ * @tpid:	the expected TPID
++ * @vid:	the expected VLAN ID
++ * @pbit:	the expected priority
++ */
++static void t_tag_expect(struct kunit *test, const struct pon_netdev_info *info,
++			 u16 tpid, u16 vid, u8 pbit)
++{
++	KUNIT_ASSERT_EQ(test, info->num_tags, 1);
++	KUNIT_EXPECT_EQ(test, info->tags[0].tpid, tpid);
++	KUNIT_EXPECT_EQ(test, info->tags[0].vid, vid);
++	KUNIT_EXPECT_EQ(test, info->tags[0].pbit, pbit);
++}
++
++static void pon_offload_info_push_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_flow_key key = {};
++	struct net_device *dev;
++	struct pon_gem *gem;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, NULL, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.num_tags, 0);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, NULL, &info), 0);
++	t_tag_expect(test, &info, ETH_P_8021Q, T_PUSH_VID, T_PUSH_PBIT);
++
++	info.num_tags = 0;
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), 0);
++	t_tag_expect(test, &info, ETH_P_8021Q, T_PUSH_VID, T_PUSH_PBIT);
++
++	t_gem_no_offload_set(ctx, gem, true);
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), -EOPNOTSUPP);
++}
++
++static void pon_offload_info_tagged_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_flow_key key = {
++		.pbit = T_KEY_PBIT,
++		.pbit_valid = true,
++		.num_tags = 1,
++		.tags = {
++			{ .tpid = ETH_P_8021AD, .vid = T_KEY_VID },
++			{ .tpid = ETH_P_8021Q, .vid = T_KEY_VID },
++		},
++	};
++	struct net_device *dev;
++	struct pon_gem *gem;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), 0);
++	t_tag_expect(test, &info, ETH_P_8021AD, T_KEY_VID, T_KEY_PBIT);
++
++	key.pbit_valid = false;
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), -EOPNOTSUPP);
++
++	key.pbit_valid = true;
++	key.num_tags = 2;
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), -EOPNOTSUPP);
++
++	key.num_tags = 1;
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), -EOPNOTSUPP);
++}
++
++static void pon_offload_info_mapper_push_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_flow_key key = {};
++	struct pon_gem *gem, *other;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	other = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++				 T_TCONT_ALLOC_ID);
++	pon_test_gem_map_new(test, T_GEM_ID, T_KEY_PBIT);
++	pon_test_gem_map_new(test, T_GEM_ID + 1, T_PUSH_PBIT);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), -ENOENT);
++
++	t_gem_push_set(ctx, other, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), -ENOENT);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID + 1);
++	t_tag_expect(test, &info, ETH_P_8021Q, T_PUSH_VID, T_PUSH_PBIT);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID + 1);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), -ENOENT);
++}
++
++static void pon_offload_info_mapper_push_unmapped_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_flow_key key = {};
++	struct pon_gem *gem;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	pon_test_gem_map_new(test, T_GEM_ID, T_KEY_PBIT);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), -ENOENT);
++
++	key.pbit = T_KEY_PBIT;
++	key.pbit_valid = true;
++	key.num_tags = 1;
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++}
++
++static void pon_offload_blocked_push_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++	struct pon_gem *gem;
++
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_gem_map_new(test, T_GEM_ID, 0);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 1);
++
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(dev), 1);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
++}
++
++/**
++ * t_rx_tag_expect() - check what pon_netdev_rx_tag_get() answers
++ * @test:	the test
++ * @dev:	the network device
++ * @ret:	the expected answer
++ *
++ * The flow is untagged. When @ret is 1, the frames must arrive on @dev and
++ * the tag must be the push of t_gem_push_set() with the VLAN ID T_PUSH_VID.
++ */
++static void t_rx_tag_expect(struct kunit *test, struct net_device *dev,
++			    int ret)
++{
++	struct pon_netdev_rx_info info = {};
++
++	KUNIT_EXPECT_EQ(test, pon_netdev_rx_tag_get(dev, NULL, &info), ret);
++	if (ret != 1)
++		return;
++
++	KUNIT_EXPECT_EQ(test, info.ifindex, dev->ifindex);
++	KUNIT_EXPECT_EQ(test, info.tag.tpid, ETH_P_8021Q);
++	KUNIT_EXPECT_EQ(test, info.tag.vid, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, info.tag.pbit, T_PUSH_PBIT);
++}
++
++static int t_offload_block_set(struct pon_test_ctx *ctx, u32 portid, bool on);
++
++/**
++ * t_gem_dir_set() - set the direction of a GEM port
++ * @ctx:	the test context
++ * @gem:	the GEM port
++ * @dir:	the direction
++ *
++ * Context: Takes @ctx->pdev->lock.
++ */
++static void t_gem_dir_set(struct pon_test_ctx *ctx, struct pon_gem *gem,
++			  enum pon_gem_dir dir)
++{
++	mutex_lock(&ctx->pdev->lock);
++	gem->cfg.dir = dir;
++	mutex_unlock(&ctx->pdev->lock);
++}
++
++static void pon_offload_rx_tag_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_gem *gem;
++
++	t_rx_tag_expect(test, ctx->netdev, 0);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_gem_map_new(test, T_GEM_ID, 0);
++	t_rx_tag_expect(test, ctx->netdev, 0);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	t_rx_tag_expect(test, ctx->netdev, 1);
++
++	t_gem_no_offload_set(ctx, gem, true);
++	t_rx_tag_expect(test, ctx->netdev, -EOPNOTSUPP);
++	t_gem_no_offload_set(ctx, gem, false);
++
++	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, 1, true), 0);
++	t_rx_tag_expect(test, ctx->netdev, -EOPNOTSUPP);
++	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, 1, false), 0);
++	t_rx_tag_expect(test, ctx->netdev, 1);
++}
++
++static void pon_offload_rx_tag_shared_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_gem *gem, *other;
++	struct net_device *dev;
++
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	other = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++				 T_TCONT_ALLOC_ID);
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	t_rx_tag_expect(test, ctx->netdev, -EOPNOTSUPP);
++
++	t_gem_dir_set(ctx, other, PON_GEM_DIR_UPSTREAM);
++	t_rx_tag_expect(test, ctx->netdev, 1);
++
++	t_gem_dir_set(ctx, other, PON_GEM_DIR_DOWNSTREAM);
++	t_gem_push_set(ctx, other, T_PUSH_VID);
++	t_rx_tag_expect(test, ctx->netdev, -EOPNOTSUPP);
++
++	dev = pon_test_gem_link_new(test, T_GEM_ID + 1);
++	t_rx_tag_expect(test, ctx->netdev, 1);
++	t_rx_tag_expect(test, dev, 1);
++}
++
++/**
++ * t_gem_flow_vid_set() - name the VLAN ID of the flows of a GEM port
++ * @ctx:	the test context
++ * @gem:	the GEM port
++ * @vid:	the VLAN ID, 0 for none
++ *
++ * Context: Takes @ctx->pdev->lock.
++ */
++static void t_gem_flow_vid_set(struct pon_test_ctx *ctx, struct pon_gem *gem,
++			       u16 vid)
++{
++	mutex_lock(&ctx->pdev->lock);
++	gem->cfg.flow_vid = vid;
++	mutex_unlock(&ctx->pdev->lock);
++}
++
++/**
++ * t_vid_key() - build the key of a flow with one 802.1Q tag
++ * @vid:	the VLAN ID of the tag
++ *
++ * The key has a valid priority of 0. The second tag holds the same VLAN ID
++ * for a test that raises the number of tags.
++ *
++ * Return: the key.
++ */
++static struct pon_flow_key t_vid_key(u16 vid)
++{
++	struct pon_flow_key key = {
++		.pbit_valid = true,
++		.num_tags = 1,
++		.tags = {
++			{ .tpid = ETH_P_8021Q, .vid = vid },
++			{ .tpid = ETH_P_8021Q, .vid = vid },
++		},
++	};
++
++	return key;
++}
++
++/**
++ * t_vid_mapper_new() - create a gem-mapper that maps one P-bit
++ * @test:	the test
++ * @gem_id:	the GEM port the mapper maps
++ * @pbit:	the P-bit that it maps
++ *
++ * The mapper claims the GEM port, so its frames arrive on the mapper.
++ *
++ * Return: the gem-mapper network device.
++ */
++static struct net_device *t_vid_mapper_new(struct kunit *test, u16 gem_id,
++					   u8 pbit)
++{
++	struct pon_gem_map_cfg cfg = {
++		.gem_id = gem_id,
++		.pbit = pbit,
++	};
++	struct net_device *mapper;
++
++	mapper = pon_test_mapper_link_new(test);
++	cfg.ifindex = mapper->ifindex;
++	pon_test_gem_map_add(test, &cfg);
++	t_gem_map_claim(test->priv, &cfg);
++
++	return mapper;
++}
++
++/**
++ * t_main_map_fill() - map every P-bit of the data interface to a GEM port
++ * @test:	the test
++ * @gem_id:	the GEM port
++ */
++static void t_main_map_fill(struct kunit *test, u16 gem_id)
++{
++	unsigned int pbit;
++
++	for (pbit = 0; pbit < PON_MAP_PBITS; pbit++)
++		pon_test_gem_map_new(test, gem_id, pbit);
++}
++
++static void pon_offload_info_flow_vid_test(struct kunit *test)
++{
++	struct pon_flow_key key = t_vid_key(T_KEY_VID);
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_flow_key plain = {};
++	struct net_device *mapper;
++	struct pon_gem *gem;
++
++	t_offload_link_up(test);
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	gem = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++			       T_TCONT_ALLOC_ID);
++	t_main_map_fill(test, T_GEM_ID);
++	mapper = t_vid_mapper_new(test, T_GEM_ID + 1, 0);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID);
++
++	t_gem_flow_vid_set(ctx, gem, T_KEY_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID + 1);
++	t_tag_expect(test, &info, ETH_P_8021Q, T_KEY_VID, 0);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &plain, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, info.num_tags, 0);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(mapper, &key, &info), -EOPNOTSUPP);
++
++	t_gem_no_offload_set(ctx, gem, true);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &plain, &info), 0);
++}
++
++static void pon_offload_info_flow_vid_refused_test(struct kunit *test)
++{
++	struct pon_flow_key key = t_vid_key(T_KEY_VID + 1);
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_flow_key plain = {};
++	struct pon_gem *gem;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	t_main_map_fill(test, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++
++	t_gem_flow_vid_set(ctx, gem, T_KEY_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &plain, &info),
++			-EOPNOTSUPP);
++
++	key = t_vid_key(T_KEY_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	key.pbit = T_KEY_PBIT;
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++	key.pbit = 0;
++	key.pbit_valid = false;
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++	key.pbit_valid = true;
++	key.num_tags = 2;
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++	key.num_tags = 1;
++	key.tags[0].tpid = ETH_P_8021AD;
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++}
++
++static void pon_offload_info_flow_vid_push_test(struct kunit *test)
++{
++	struct pon_flow_key key = t_vid_key(T_KEY_VID);
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_gem_map_cfg cfg = {
++		.gem_id = T_GEM_ID + 1,
++		.pbit = T_PUSH_PBIT,
++	};
++	struct pon_gem *gem, *other;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	other = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++				 T_TCONT_ALLOC_ID);
++	cfg.ifindex = t_vid_mapper_new(test, T_GEM_ID, 0)->ifindex;
++	pon_test_gem_map_add(test, &cfg);
++	t_gem_map_claim(ctx, &cfg);
++	t_gem_flow_vid_set(ctx, gem, T_KEY_VID);
++	t_gem_flow_vid_set(ctx, other, T_KEY_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++
++	t_gem_push_set(ctx, other, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID + 1);
++	t_tag_expect(test, &info, ETH_P_8021Q, T_PUSH_VID, T_PUSH_PBIT);
++}
++
++static void pon_offload_info_flow_vid_gem_netdev_test(struct kunit *test)
++{
++	struct pon_flow_key key = t_vid_key(T_KEY_VID);
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct pon_gem *gem, *other;
++	struct net_device *dev;
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	other = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++				 T_TCONT_ALLOC_ID);
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++	t_gem_flow_vid_set(ctx, gem, T_KEY_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, NULL, &info), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_info_get(dev, &key, &info), -EOPNOTSUPP);
++
++	t_gem_flow_vid_set(ctx, other, T_KEY_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info),
++			-EOPNOTSUPP);
++}
++
++/**
++ * t_rx_vid_expect() - check what pon_netdev_rx_tag_get() answers for a flow
++ * @test:	the test
++ * @dev:	the network device the flow arrives on
++ * @key:	the key of the flow
++ * @ret:	the expected answer
++ * @arrival:	the expected network device of the frames when @ret is 1
++ * @vid:	the expected VLAN ID of the tag when @ret is 1
++ * @pbit:	the expected priority of the tag when @ret is 1
++ *
++ * When @ret is 1, the tag must also have the TPID of 802.1Q.
++ */
++static void t_rx_vid_expect(struct kunit *test, struct net_device *dev,
++			    const struct pon_flow_key *key, int ret,
++			    const struct net_device *arrival, u16 vid, u8 pbit)
++{
++	struct pon_netdev_rx_info info = {};
++
++	KUNIT_EXPECT_EQ(test, pon_netdev_rx_tag_get(dev, key, &info), ret);
++	if (ret != 1)
++		return;
++
++	KUNIT_EXPECT_EQ(test, info.ifindex, arrival->ifindex);
++	KUNIT_EXPECT_EQ(test, info.tag.tpid, ETH_P_8021Q);
++	KUNIT_EXPECT_EQ(test, info.tag.vid, vid);
++	KUNIT_EXPECT_EQ(test, info.tag.pbit, pbit);
++}
++
++static void pon_offload_rx_flow_vid_test(struct kunit *test)
++{
++	struct pon_flow_key other_key = t_vid_key(T_KEY_VID + 1);
++	struct pon_flow_key key = t_vid_key(T_KEY_VID);
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *pon = ctx->netdev;
++	struct pon_gem *gem, *other;
++	struct net_device *mapper;
++
++	key.pbit_valid = false;
++	other = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX,
++				 T_TCONT_ALLOC_ID);
++	gem = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++			       T_TCONT_ALLOC_ID);
++	mapper = t_vid_mapper_new(test, T_GEM_ID + 1, 0);
++	t_gem_flow_vid_set(ctx, gem, T_KEY_VID);
++
++	t_rx_vid_expect(test, pon, &key, 1, mapper, T_KEY_VID, 0);
++	t_rx_vid_expect(test, pon, &other_key, -EOPNOTSUPP, NULL, 0, 0);
++	t_rx_vid_expect(test, mapper, &key, -EOPNOTSUPP, NULL, 0, 0);
++	t_rx_tag_expect(test, pon, 0);
++	t_rx_tag_expect(test, mapper, -EOPNOTSUPP);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	t_rx_vid_expect(test, pon, &key, 1, mapper, T_PUSH_VID, T_PUSH_PBIT);
++
++	t_gem_no_offload_set(ctx, gem, true);
++	t_rx_vid_expect(test, pon, &key, -EOPNOTSUPP, NULL, 0, 0);
++	t_rx_tag_expect(test, pon, 0);
++
++	t_gem_no_offload_set(ctx, gem, false);
++	t_gem_no_offload_set(ctx, other, true);
++	t_rx_vid_expect(test, pon, &key, 1, mapper, T_PUSH_VID, T_PUSH_PBIT);
++	t_rx_tag_expect(test, pon, -EOPNOTSUPP);
++
++	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, 1, true), 0);
++	t_rx_vid_expect(test, pon, &key, -EOPNOTSUPP, NULL, 0, 0);
++}
++
++static void pon_offload_rx_flow_vid_shared_test(struct kunit *test)
++{
++	struct pon_flow_key key = t_vid_key(T_KEY_VID);
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *pon = ctx->netdev;
++	struct pon_gem *gem, *other;
++
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	other = pon_test_gem_new(test, T_GEM_ID + 1, T_TCONT_INDEX,
++				 T_TCONT_ALLOC_ID);
++	t_gem_flow_vid_set(ctx, gem, T_KEY_VID);
++	t_rx_vid_expect(test, pon, &key, -EOPNOTSUPP, NULL, 0, 0);
++	t_rx_tag_expect(test, pon, -EOPNOTSUPP);
++
++	t_gem_flow_vid_set(ctx, other, T_KEY_VID);
++	t_rx_vid_expect(test, pon, &key, 1, pon, T_KEY_VID, 0);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	t_rx_vid_expect(test, pon, &key, -EOPNOTSUPP, NULL, 0, 0);
++	t_gem_push_set(ctx, other, T_PUSH_VID);
++	t_rx_vid_expect(test, pon, &key, 1, pon, T_PUSH_VID, T_PUSH_PBIT);
++}
++
++static void pon_offload_rx_unnamed_vid_test(struct kunit *test)
++{
++	struct pon_flow_key key = t_vid_key(T_KEY_VID);
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_gem *gem;
++
++	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	t_rx_vid_expect(test, ctx->netdev, &key, 1, ctx->netdev, T_KEY_VID, 0);
++
++	key.num_tags = 2;
++	t_rx_vid_expect(test, ctx->netdev, &key, -EOPNOTSUPP, NULL, 0, 0);
++
++	key.num_tags = 1;
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	t_rx_vid_expect(test, ctx->netdev, &key, -EOPNOTSUPP, NULL, 0, 0);
++}
++
+ /**
+  * t_flow_block_cmd() - fill in a clsact ingress flow block request
+  * @offload:	the request
+@@ -3071,7 +3717,7 @@ static void t_main_blocked(struct kunit *test)
+ 	gem = pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
+ 	t_gem_no_offload_set(ctx, gem, true);
+ 	pon_test_gem_map_new(test, T_GEM_ID, T_KEY_PBIT);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ }
+ 
+ /**
+@@ -3107,10 +3753,11 @@ static int t_offload_block_set(struct pon_test_ctx *ctx, u32 portid, bool on)
+ static void t_block_expect(struct pon_test_ctx *ctx, struct net_device *dev,
+ 			   bool blocked)
+ {
+-	t_info_expect(ctx, dev, blocked ? -EOPNOTSUPP : 0);
+-	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(dev), blocked);
+-	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(ctx->netdev),
+-			blocked);
++	int ret = blocked ? -EOPNOTSUPP : 0;
++
++	t_info_expect(ctx, dev, ret);
++	KUNIT_EXPECT_EQ(ctx->test, pon_test_rx_tag_get(dev), ret);
++	KUNIT_EXPECT_EQ(ctx->test, pon_test_rx_tag_get(ctx->netdev), ret);
+ }
+ 
+ /**
+@@ -3192,7 +3839,7 @@ static void pon_offload_block_session_test(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, true), 0);
+ 
+ 	pon_test_state_report(ctx, PON_PLOAM_STATE_O1);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ 
+ 	pon_test_activate(ctx);
+ 	t_block_expect(ctx, dev, true);
+@@ -3213,7 +3860,7 @@ static void pon_offload_info_conduit_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, pon_netdev_info_get(ctx->conduit, &key, &info),
+ 			-ENODEV);
+ 	KUNIT_EXPECT_NULL(test, info.conduit);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->conduit));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->conduit), -ENODEV);
+ }
+ 
+ static void pon_offload_unregistering_test(struct kunit *test)
+@@ -3229,13 +3876,13 @@ static void pon_offload_unregistering_test(struct kunit *test)
+ 	t_main_blocked(test);
+ 
+ 	pon_test_going_away_set(ctx, true);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -ENODEV);
+ 	KUNIT_EXPECT_EQ(test, pon_netdev_info_get(ctx->netdev, &key, &info),
+ 			-ENODEV);
+ 	pon_test_going_away_set(ctx, false);
+ 
+ 	KUNIT_EXPECT_NULL(test, info.conduit);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ }
+ 
+ static void pon_flow_block_no_op_test(struct kunit *test)
+@@ -3397,12 +4044,27 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_offload_blocked_plain_test),
+ 	KUNIT_CASE(pon_offload_blocked_gem_test),
+ 	KUNIT_CASE(pon_offload_blocked_main_test),
++	KUNIT_CASE(pon_offload_blocked_unmapped_test),
+ 	KUNIT_CASE(pon_offload_blocked_mapper_test),
+ 	KUNIT_CASE(pon_offload_blocked_unregister_test),
+ 	KUNIT_CASE(pon_offload_info_plain_test),
+ 	KUNIT_CASE(pon_offload_info_gem_test),
+ 	KUNIT_CASE(pon_offload_info_main_test),
+ 	KUNIT_CASE(pon_offload_info_mapper_test),
++	KUNIT_CASE(pon_offload_info_push_test),
++	KUNIT_CASE(pon_offload_info_tagged_test),
++	KUNIT_CASE(pon_offload_info_mapper_push_test),
++	KUNIT_CASE(pon_offload_info_mapper_push_unmapped_test),
++	KUNIT_CASE(pon_offload_blocked_push_test),
++	KUNIT_CASE(pon_offload_info_flow_vid_test),
++	KUNIT_CASE(pon_offload_info_flow_vid_refused_test),
++	KUNIT_CASE(pon_offload_info_flow_vid_push_test),
++	KUNIT_CASE(pon_offload_info_flow_vid_gem_netdev_test),
++	KUNIT_CASE(pon_offload_rx_flow_vid_test),
++	KUNIT_CASE(pon_offload_rx_flow_vid_shared_test),
++	KUNIT_CASE(pon_offload_rx_unnamed_vid_test),
++	KUNIT_CASE(pon_offload_rx_tag_test),
++	KUNIT_CASE(pon_offload_rx_tag_shared_test),
+ 	KUNIT_CASE(pon_flow_block_binder_test),
+ 	KUNIT_CASE(pon_flow_block_unbound_test),
+ 	KUNIT_CASE(pon_flow_block_refcount_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -599,6 +599,19 @@ void pon_test_netdev_destroy(struct net_device *dev)
+ 	free_netdev(dev);
+ }
+ 
++/**
++ * pon_test_rx_tag_get() - ask pon_netdev_rx_tag_get() and drop the answer
++ * @dev:	a network device
++ *
++ * Return: what pon_netdev_rx_tag_get() answered.
++ */
++int pon_test_rx_tag_get(struct net_device *dev)
++{
++	struct pon_netdev_rx_info info;
++
++	return pon_netdev_rx_tag_get(dev, NULL, &info);
++}
++
+ /**
+  * pon_test_conduit_ctx() - the test context of a test conduit
+  * @conduit:	the conduit of pon_test_conduit_create()
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -418,6 +418,53 @@ static int t_gem_new_no_offload(struct pon_test_ctx *ctx, u32 gem_id,
+ 	return t_request(ctx, skb);
+ }
+ 
++/**
++ * t_gem_new_push() - send gem-new for a downstream GEM port with a push
++ * @ctx:	the test context
++ * @vid:	the push VLAN ID, or T_UNSET
++ * @tpid:	the push TPID, or T_UNSET
++ * @pbit:	the push priority, or T_UNSET
++ *
++ * The GEM port is T_GEM_ID.
++ *
++ * Return: what t_request() answered.
++ */
++static int t_gem_new_push(struct pon_test_ctx *ctx, u32 vid, u32 tpid,
++			  u32 pbit)
++{
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_GEM_NEW);
++
++	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
++	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
++	t_put_opt(ctx, skb, PON_A_GEM_PUSH_VID, vid);
++	t_put_opt(ctx, skb, PON_A_GEM_PUSH_TPID, tpid);
++	t_put_opt(ctx, skb, PON_A_GEM_PUSH_PBIT, pbit);
++
++	return t_request(ctx, skb);
++}
++
++/**
++ * t_gem_new_flow_vid() - send gem-new with a flow VLAN ID
++ * @ctx:	the test context
++ * @vid:	the flow VLAN ID
++ * @push_vid:	the push VLAN ID, or T_UNSET
++ *
++ * The GEM port is T_GEM_ID.
++ *
++ * Return: what t_request() answered.
++ */
++static int t_gem_new_flow_vid(struct pon_test_ctx *ctx, u32 vid, u32 push_vid)
++{
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_GEM_NEW);
++
++	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
++	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
++	t_put_u32(ctx, skb, PON_A_GEM_FLOW_VID, vid);
++	t_put_opt(ctx, skb, PON_A_GEM_PUSH_VID, push_vid);
++
++	return t_request(ctx, skb);
++}
++
+ /**
+  * t_gem_get() - send gem-get and drop the reply
+  * @ctx:	the test context
+@@ -1527,6 +1574,89 @@ static void pon_nl_gem_new_no_offload_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
+ }
+ 
++static void pon_nl_gem_new_push_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_gem_cfg cfg;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, T_UNSET, T_UNSET), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	cfg = t_gem_cfg(ctx, T_GEM_ID);
++	KUNIT_EXPECT_TRUE(test, cfg.push_valid);
++	KUNIT_EXPECT_EQ(test, cfg.push.tpid, ETH_P_8021Q);
++	KUNIT_EXPECT_EQ(test, cfg.push.vid, 60);
++	KUNIT_EXPECT_EQ(test, cfg.push.pbit, 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, ETH_P_8021Q, 0), 0);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 61, T_UNSET, T_UNSET),
++			-EEXIST);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, ETH_P_8021AD, T_UNSET),
++			-EEXIST);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, T_UNSET, 1), -EEXIST);
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, T_GEM_ID), -EEXIST);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 1);
++}
++
++static void pon_nl_gem_new_beside_push_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, T_GEM_ID + 1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, T_UNSET, T_UNSET), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, T_GEM_ID + 2), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++}
++
++static void pon_nl_gem_new_push_refused_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, T_UNSET, ETH_P_8021Q, 0),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, T_UNSET, T_UNSET, 1),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, ETH_P_IP, 0), -EINVAL);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 4095, T_UNSET, 0), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, T_UNSET, 8), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_gem_new_push(ctx, 60, 0x18100, 0), -ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
++}
++
++static void pon_nl_gem_new_flow_vid_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_gem_cfg cfg;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_flow_vid(ctx, 0, T_UNSET), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_gem_new_flow_vid(ctx, 4095, T_UNSET), -ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_flow_vid(ctx, 60, T_UNSET), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	cfg = t_gem_cfg(ctx, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, cfg.flow_vid, 60);
++	KUNIT_EXPECT_FALSE(test, cfg.push_valid);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_flow_vid(ctx, 60, T_UNSET), 0);
++	KUNIT_EXPECT_EQ(test, t_gem_new_flow_vid(ctx, 61, T_UNSET), -EEXIST);
++	KUNIT_EXPECT_EQ(test, t_gem_new_flow_vid(ctx, 60, 60), -EEXIST);
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, T_GEM_ID), -EEXIST);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 1);
++}
++
+ static void pon_nl_gem_new_other_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3415,6 +3545,47 @@ static void pon_nl_gem_get_attrs_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_NO_OFFLOAD]), 1);
+ }
+ 
++static void pon_nl_gem_get_push_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct nlattr *tb[PON_A_GEM_MAX + 1];
++
++	KUNIT_ASSERT_EQ(test, t_gem_new_push(ctx, 60, ETH_P_8021AD, 6), 0);
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_PUSH_VID]);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_PUSH_TPID]);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_PUSH_PBIT]);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_PUSH_VID]), 60);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_PUSH_TPID]),
++			ETH_P_8021AD);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_PUSH_PBIT]), 6);
++
++	KUNIT_ASSERT_EQ(test, t_gem_del(ctx, T_GEM_ID), 0);
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, T_GEM_ID), 0);
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_GEM_PUSH_VID]);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_GEM_PUSH_TPID]);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_GEM_PUSH_PBIT]);
++}
++
++static void pon_nl_gem_get_flow_vid_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct nlattr *tb[PON_A_GEM_MAX + 1];
++
++	KUNIT_ASSERT_EQ(test, t_gem_new_flow_vid(ctx, 60, 70), 0);
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_FLOW_VID]);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_PUSH_VID]);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_FLOW_VID]), 60);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_PUSH_VID]), 70);
++
++	KUNIT_ASSERT_EQ(test, t_gem_del(ctx, T_GEM_ID), 0);
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, T_GEM_ID), 0);
++	t_gem_attrs_get(ctx, tb);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_GEM_FLOW_VID]);
++}
++
+ static void pon_nl_gem_get_encrypted_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3550,7 +3721,8 @@ static void t_offload_block_expect(struct pon_test_ctx *ctx, u32 on)
+ 
+ 	t_dev_get(ctx, tb);
+ 	KUNIT_EXPECT_EQ(ctx->test, t_u32(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), on);
+-	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(ctx->netdev), on);
++	KUNIT_EXPECT_EQ(ctx->test, pon_test_rx_tag_get(ctx->netdev),
++			on ? -EOPNOTSUPP : 0);
+ }
+ 
+ static void pon_nl_offload_block_test(struct kunit *test)
+@@ -3603,10 +3775,10 @@ static void pon_nl_offload_block_close_test(struct kunit *test)
+ 	struct pon_test_ctx *ctx = test->priv;
+ 
+ 	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, 1), 0);
+-	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), -EOPNOTSUPP);
+ 
+ 	pon_test_nl_close(ctx);
+-	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
+ 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->pdev->offload_block_portid), 0);
+ }
+ 
+@@ -4666,6 +4838,12 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_gem_new_tcont_dir_test),
+ 	KUNIT_CASE(pon_nl_gem_new_same_test),
+ 	KUNIT_CASE(pon_nl_gem_new_no_offload_test),
++	KUNIT_CASE(pon_nl_gem_new_push_test),
++	KUNIT_CASE(pon_nl_gem_new_beside_push_test),
++	KUNIT_CASE(pon_nl_gem_new_push_refused_test),
++	KUNIT_CASE(pon_nl_gem_get_push_test),
++	KUNIT_CASE(pon_nl_gem_new_flow_vid_test),
++	KUNIT_CASE(pon_nl_gem_get_flow_vid_test),
+ 	KUNIT_CASE(pon_nl_gem_new_other_test),
+ 	KUNIT_CASE(pon_nl_gem_new_full_test),
+ 	KUNIT_CASE(pon_nl_gem_new_fail_test),
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -172,6 +172,7 @@ extern const struct software_node pon_test_conduit_node;
+ 
+ struct net_device *pon_test_netdev_create(void);
+ void pon_test_netdev_destroy(struct net_device *dev);
++int pon_test_rx_tag_get(struct net_device *dev);
+ 
+ int pon_test_init_caps(struct kunit *test, const struct pon_dev_ops *ops,
+ 		       const struct pon_dev_caps *caps);

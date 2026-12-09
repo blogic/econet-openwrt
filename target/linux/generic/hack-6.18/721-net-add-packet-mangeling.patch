@@ -19,7 +19,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -1766,6 +1766,7 @@ enum netdev_priv_flags {
+@@ -1767,6 +1767,7 @@ enum netdev_priv_flags {
  	IFF_L3MDEV_RX_HANDLER		= 1<<29,
  	IFF_NO_ADDRCONF			= BIT_ULL(30),
  	IFF_TX_SKB_NO_LINEAR		= BIT_ULL(31),
@@ -27,7 +27,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  };
  
  /* Specifies the type of the struct net_device::ml_priv pointer */
-@@ -2270,6 +2271,11 @@ struct net_device {
+@@ -2274,6 +2275,11 @@ struct net_device {
  	const struct tlsdev_ops *tlsdev_ops;
  #endif
  
@@ -39,8 +39,8 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	unsigned int		operstate;
  	unsigned char		link_mode;
  
-@@ -2348,6 +2354,10 @@ struct net_device {
- 	struct psp_dev __rcu	*psp_dev;
+@@ -2355,6 +2361,10 @@ struct net_device {
+ 	struct pon_dev __rcu	*pon_dev;
  #endif
  
 +#ifdef CONFIG_ETHERNET_PACKET_MANGLE

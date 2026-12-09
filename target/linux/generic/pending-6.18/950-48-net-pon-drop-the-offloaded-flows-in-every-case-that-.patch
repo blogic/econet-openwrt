@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:45 +0100
+Subject: [PATCH] net: pon: drop the offloaded flows in every case that ends
+ them
+
+A forwarding engine keeps a bound flow until the core calls flow_flush
+or a request removes the flow. Four cases leave flows behind that
+nothing removes in time. Drop the flows there:
+
+- Before a transmit channel closes, in pon_conduit_channel_set(). A MAC
+  driver reports the release of an alloc-id after it closed the channel.
+  One run of the driver can give the channel to another alloc-id, so the
+  old flows could send in its grants until the queued flush runs. The
+  queued flush stays for a driver that does not gate its channels.
+- When the MAC driver unregisters, once the device is marked as going
+  away. The queued flush can run after the conduit is detached and reach
+  no engine. pon_netdev_info_get() refuses from then on, so no new flow
+  leaves by the device.
+- At the last unbind of a flow block. A flow table unbinds its blocks
+  before it frees its flows, so the requests that remove the flows find
+  no callback. The caller holds the lock of the flow table for writing
+  and the callback has left the list, so no request comes after the
+  flush. The instance lock nests inside that lock already, when a driver
+  resolves a flow. The flush covers every GEM port, because a block does
+  not know its flows. Another flow table offers its flows again while
+  their frames arrive.
+- When a GEM network device takes over the downstream frames of its GEM
+  port or gives them back. A downstream flow bound before keeps the old
+  ingress device and bypasses the new one. The flush comes after the
+  change is visible to pon_dev_rx(), so a flow that is resolved
+  meanwhile sees a new flush generation.
+
+The MAC driver releases an alloc-id before it acknowledges the message,
+so the first flush runs while the OLT waits. The flow_flush callback
+therefore must not sleep and walks only the flows of the PON network
+devices.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst | 21 +++++----
+ include/net/pon/types.h          | 35 ++++++++------
+ net/pon/pon_conduit.c            | 27 ++++++++---
+ net/pon/pon_gem.c                |  2 +
+ net/pon/pon_main.c               |  9 ++--
+ net/pon/pon_offload.c            |  4 +-
+ net/pon/tests/conduit.c          | 80 ++++++++++++++++++++++++++++++++
+ net/pon/tests/fixture.c          |  3 ++
+ net/pon/tests/pon_test.h         |  3 ++
+ 9 files changed, 148 insertions(+), 36 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -394,11 +394,13 @@ refuses is refused.
+ 
+ Some conduits gate each transmit channel. The MAC driver tells such a conduit
+ with ``pon_conduit_channel_set()`` when it bound an alloc-id to a channel and
+-when it released one. On a release the ``channel_set`` callback of the
+-conduit's driver drops what the channel still holds, so that no frame of the
+-old alloc-id leaves with the next alloc-id that takes the channel. The call
+-is not repeated for a conduit that pairs or goes up later, so such a driver
+-also opens a channel with the first frame it is given for it.
++when it released one. On a release the core first calls ``flow_flush`` for
++every GEM port, so that no offloaded flow sends to the channel any more. The
++``channel_set`` callback of the conduit's driver then drops what the channel
++still holds, so that no frame of the old alloc-id leaves with the next
++alloc-id that takes the channel. The call is not repeated for a conduit that
++pairs or goes up later, so such a driver also opens a channel with the first
++frame it is given for it.
+ 
+ The driver of the forwarding engine asks ``pon_netdev_offload_blocked()`` for
+ the device a flow arrives on and ``pon_netdev_info_get()`` for the one it
+@@ -414,10 +416,11 @@ binds the flow. The driver closes this gap with a generation:
+   flow table. If the generation changed, it refuses the flow.
+ 
+ The core calls ``flow_flush`` when an answer of these two functions can have
+-changed for a bound flow or when a mapper rule changes the network device that
+-a GEM port delivers to. A ``tcont-set`` that changes nothing drops no flow. A
+-flow that arrives from the PON names no GEM port, so the driver drops it in
+-each call, also in one for a single GEM port.
++changed for a bound flow, when a mapper rule or a GEM network device changes
++the network device that a GEM port delivers to, or when no request would remove
++the flows any more. A ``tcont-set`` that changes nothing drops no flow. A flow
++that arrives from the PON names no GEM port, so the driver drops it in each
++call, also in one for a single GEM port.
+ 
+ The two functions take the instance lock and may sleep. The core calls
+ ``flow_flush`` with that lock held, so the driver does not call them with the
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -544,26 +544,33 @@ struct pon_conduit_ops {
+ 	/**
+ 	 * @flow_flush: drop the offloaded flows of one GEM port, or of every
+ 	 *		GEM port when @gem is PON_GEM_ANY, optional. A GEM port
+-	 *		that goes, a mapper rule that changes and a link
+-	 *		that returns with its T-CONTs bound to other channels
+-	 *		all leave bound flows naming something the ONU no
+-	 *		longer means. Called with the instance lock held, so it
+-	 *		must not take a lock that its driver holds around a call
+-	 *		of pon_netdev_info_get(), which takes the instance lock.
++	 *		that goes, a mapper rule that changes, a GEM network
++	 *		device that is created or deleted, a transmit
++	 *		channel that closes and a link that returns with its
++	 *		T-CONTs bound to other channels all leave bound flows
++	 *		naming something the ONU no longer means. The last
++	 *		unbind of a flow block leaves flows that no request
++	 *		removes any more. Called with
++	 *		the instance lock held, so it must not take a lock that
++	 *		its driver holds around a call of
++	 *		pon_netdev_info_get(), which takes the instance lock.
++	 *		It does not sleep and walks no more than the flows of
++	 *		the PON network devices.
+ 	 */
+ 	void (*flow_flush)(struct net_device *conduit, u16 gem);
+ 
+ 	/**
+ 	 * @channel_set: open or close one transmit channel, optional. The MAC
+ 	 *		 driver bound an alloc-id to @channel (@on) or released
+-	 *		 it. On a release the driver drops what the channel
+-	 *		 still holds before it returns, so that no frame of the
+-	 *		 old alloc-id leaves with the next one that takes the
+-	 *		 channel. The call is not repeated for a conduit that
+-	 *		 pairs or goes up later. Such a driver opens a channel
+-	 *		 with the first frame it is given for it. Called in
+-	 *		 process context with the instance lock held, may
+-	 *		 sleep. Returns 0, or a negative errno.
++	 *		 it. The core calls @flow_flush for every GEM port
++	 *		 before a release. On a release the driver drops what
++	 *		 the channel still holds before it returns, so that no
++	 *		 frame of the old alloc-id leaves with the next one that
++	 *		 takes the channel. The call is not repeated for a
++	 *		 conduit that pairs or goes up later. Such a driver
++	 *		 opens a channel with the first frame it is given for
++	 *		 it. Called in process context with the instance lock
++	 *		 held, may sleep. Returns 0, or a negative errno.
+ 	 */
+ 	int (*channel_set)(struct net_device *conduit, unsigned int channel,
+ 			   bool on);
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -539,6 +539,7 @@ int pon_conduit_setup_tc(struct pon_dev *pdev, unsigned int channel,
+  * it released one, also when it stops the link. The channel is the one
+  * its tcont_channel callback answers. The channel_set callback of the
+  * conduit's driver opens the channel or drops what it holds and closes it.
++ * The offloaded flows are dropped before a channel closes.
+  *
+  * Context: Process context, with @pdev->lock held. May sleep.
+  * Return: 0, also without a conduit or without the callback, or what the
+@@ -554,6 +555,9 @@ int pon_conduit_channel_set(struct pon_dev *pdev, unsigned int channel,
+ 
+ 	lockdep_assert_held(&pdev->lock);
+ 
++	if (!on)
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++
+ 	conduit = pon_conduit_hold(pdev, &ops, &tracker);
+ 	if (!conduit)
+ 		return 0;
+@@ -620,8 +624,9 @@ static void pon_flow_block_release(void *cb_priv)
+  * callback of the core, never one of the conduit's driver. The callback
+  * hands each flow to the conduit the instance has at that moment. A conduit
+  * can go while a flow table is bound, so nothing of its driver may stay
+- * behind in the block.
++ * behind in the block. The last unbind drops the offloaded flows.
+  *
++ * Context: Process context. Takes @pdev->lock at the last unbind.
+  * Return: 0, -EOPNOTSUPP for a binder other than clsact ingress, -ENOENT
+  * for an unbind of a block that was not bound, or a negative errno.
+  */
+@@ -660,10 +665,15 @@ int pon_flow_block_setup(struct pon_dev *pdev,
+ 		if (!block_cb)
+ 			return -ENOENT;
+ 
+-		if (!flow_block_cb_decref(block_cb)) {
+-			flow_block_cb_remove(block_cb, offload);
+-			list_del(&block_cb->driver_list);
+-		}
++		if (flow_block_cb_decref(block_cb))
++			return 0;
++
++		flow_block_cb_remove(block_cb, offload);
++		list_del(&block_cb->driver_list);
++
++		mutex_lock(&pdev->lock);
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++		mutex_unlock(&pdev->lock);
+ 		return 0;
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -678,8 +688,11 @@ EXPORT_SYMBOL_IF_KUNIT(pon_flow_block_setup);
+  *
+  * Nothing the conduit's engine holds about a GEM port outlives the GEM port
+  * itself, so the core tells it when one goes, when the rules that select one
+- * change, when a GEM port that refuses offload appears, when an alloc-id is
+- * released and when the link returns with its T-CONTs bound anew.
++ * change, when one gets or loses a network device of its own, when a GEM port
++ * that refuses offload appears, before a transmit channel closes, when an
++ * alloc-id is released, when the activation state changes and when the MAC
++ * driver unregisters. The last unbind of a flow block drops them too, because
++ * nothing removes them one by one after it.
+  *
+  * Context: Called with @pdev->lock held.
+  */
+--- a/net/pon/pon_gem.c
++++ b/net/pon/pon_gem.c
+@@ -223,6 +223,7 @@ static int pon_gem_link_attach(struct pon_dev *pdev, struct net_device *dev,
+ 	priv->link.pdev = pdev;
+ 	gem->gem_netdev = dev;
+ 	rcu_assign_pointer(dev->pon_dev, pdev);
++	pon_conduit_flow_flush(pdev, priv->gem_id);
+ 	pon_dev_carrier_update(pdev);
+ 
+ 	return 0;
+@@ -282,6 +283,7 @@ static void pon_gem_link_detach(struct pon_dev *pdev, struct net_device *dev)
+ 	gem = pon_gem_find(pdev, priv->gem_id);
+ 	if (gem && gem->gem_netdev == dev)
+ 		gem->gem_netdev = NULL;
++	pon_conduit_flow_flush(pdev, priv->gem_id);
+ }
+ 
+ /**
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -330,10 +330,10 @@ EXPORT_SYMBOL_GPL(pon_dev_put);
+  * @pdev:	PON device structure
+  *
+  * Stops the upstream link through the driver's enable callback when it is
+- * enabled, then withdraws the device. It takes the schedulers of the T-CONTs
+- * off the conduit's channels while the conduit is still paired. Once this
+- * returns no netlink request, no work item and no network device of the core
+- * reaches the driver.
++ * enabled, then withdraws the device. It drops the offloaded flows and takes
++ * the schedulers of the T-CONTs off the conduit's channels while the conduit
++ * is still paired. Once this returns no netlink request, no work item and no
++ * network device of the core reaches the driver.
+  *
+  * The device itself stays until the driver calls pon_dev_put(). What a
+  * driver still reports to it in between, from an interrupt or from the data
+@@ -364,6 +364,7 @@ void pon_dev_unregister(struct pon_dev *pdev)
+ 	pon_nl_notify_dev(pdev, PON_CMD_DEV_DEL_NTF);
+ 
+ 	WRITE_ONCE(pdev->going_away, true);
++	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 	pon_delayed_work_cancel(pdev, &pdev->fec_work);
+ 	pon_delayed_work_cancel(pdev, &pdev->hold_work);
+ 	mutex_unlock(&pdev->lock);
+--- a/net/pon/pon_offload.c
++++ b/net/pon/pon_offload.c
+@@ -34,8 +34,8 @@ void pon_offload_init(struct pon_dev *pdev)
+  *
+  * An activation edge or a released alloc-id is reported from the middle of
+  * the PLOAM exchange that caused it. The acknowledgment the OLT waits for
+- * goes out after the report returns. Nothing that walks the conduit's tables
+- * belongs there, so the flush runs in the instance's context afterwards.
++ * goes out after the report returns, so the flush runs in the instance's
++ * context afterwards.
+  */
+ void pon_offload_flush_sched(struct pon_dev *pdev)
+ {
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -2403,6 +2403,60 @@ static void pon_conduit_channel_set_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, ctx->conduit_channel_on);
+ }
+ 
++static void pon_flush_block_unbind_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct flow_block block, other;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	flow_block_init(&block);
++	flow_block_init(&other);
++
++	t_flow_block_bind(test, &block);
++	t_flow_block_bind(test, &block);
++	t_flow_block_bind(test, &other);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++
++	t_flow_block_unbind(test, &block);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++
++	t_flow_block_unbind(test, &block);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++
++	t_flow_block_unbind(test, &other);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++}
++
++static void pon_flush_channel_close_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	KUNIT_EXPECT_EQ(test, t_channel_set(ctx, T_TCONT_CHANNEL, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++
++	KUNIT_EXPECT_EQ(test, t_channel_set(ctx, T_TCONT_CHANNEL, false), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_sets, 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++}
++
++static void pon_flush_unregister_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	pon_test_unregister(ctx);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	KUNIT_EXPECT_TRUE(test, ctx->conduit_flush_going_away);
++}
++
+ static void pon_flush_mapper_dellink_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2428,6 +2482,28 @@ static void pon_flush_mapper_dellink_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
+ }
+ 
++static void pon_flush_gem_link_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++	unsigned int flushes;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	flushes = ctx->conduit_flushes;
++
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes + 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, T_GEM_ID);
++	KUNIT_EXPECT_PTR_EQ(test, ctx->conduit_flush_gem_netdev, dev);
++
++	ctx->conduit_flush_gem = PON_GEM_ANY;
++	pon_test_link_del(dev);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes + 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, T_GEM_ID);
++	KUNIT_EXPECT_NULL(test, ctx->conduit_flush_gem_netdev);
++}
++
+ static void pon_flush_edge_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3151,7 +3227,11 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_flush_forward_test),
+ 	KUNIT_CASE(pon_conduit_channel_set_test),
+ 	KUNIT_CASE(pon_conduit_channel_set_no_op_test),
++	KUNIT_CASE(pon_flush_block_unbind_test),
++	KUNIT_CASE(pon_flush_channel_close_test),
++	KUNIT_CASE(pon_flush_unregister_test),
+ 	KUNIT_CASE(pon_flush_mapper_dellink_test),
++	KUNIT_CASE(pon_flush_gem_link_test),
+ 	KUNIT_CASE(pon_flush_edge_test),
+ 	KUNIT_CASE(pon_flush_dealloc_test),
+ 	KUNIT_CASE(pon_pair_second_conduit_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -772,6 +772,8 @@ static void pon_test_conduit_flow_flush(struct net_device *conduit, u16 gem)
+ 
+ 	ctx->conduit_flushes++;
+ 	ctx->conduit_flush_gem = gem;
++	ctx->conduit_flush_gem_netdev = xa_load(&ctx->pdev->gem_netdevs, gem);
++	ctx->conduit_flush_going_away = READ_ONCE(ctx->pdev->going_away);
+ }
+ 
+ /**
+@@ -792,6 +794,7 @@ static int pon_test_conduit_channel_set(struct net_device *conduit,
+ 
+ 	ctx->conduit_channel_sets++;
+ 	ctx->conduit_channel_set = channel;
++	ctx->conduit_channel_flushes = ctx->conduit_flushes;
+ 	ctx->conduit_channel_on = on;
+ 
+ 	return ctx->conduit_channel_err;
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -132,8 +132,11 @@ struct pon_test_ctx {
+ 	int conduit_flow_setup_err;
+ 	unsigned int conduit_flushes;
+ 	u16 conduit_flush_gem;
++	struct net_device *conduit_flush_gem_netdev;
++	bool conduit_flush_going_away;
+ 	unsigned int conduit_channel_sets;
+ 	unsigned int conduit_channel_set;
++	unsigned int conduit_channel_flushes;
+ 	bool conduit_channel_on;
+ 	int conduit_channel_err;
+ 	unsigned int conduit_addr_sets;

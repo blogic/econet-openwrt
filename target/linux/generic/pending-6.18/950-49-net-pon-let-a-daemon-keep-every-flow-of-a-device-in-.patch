@@ -1,0 +1,773 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:51 +0100
+Subject: [PATCH] net: pon: let a daemon keep every flow of a device in
+ software
+
+An OLT can lock the service of an ONU. The OMCI daemon then installs a
+rule that drops the frames, but an offloaded flow passes no rule. A
+flush alone does not hold the lock either: the flow table offers a flow
+again as long as its frames arrive.
+
+Add the operation offload-block-set. It sets a block for the whole
+device and then drops every offloaded flow. pon_netdev_info_get() and
+pon_netdev_offload_blocked() refuse while the block stands. The set and
+the answers use the instance lock and the flush advances the generation
+that the driver compares at the insert, so a flow that was resolved
+before the set is refused as well.
+
+The block belongs to the socket that set it and ends when the socket
+closes, like the claim on the OMCI channel. So a daemon that crashes
+leaves no block behind. The end of a session does not end it: a lock is
+a setting in the MIB of the ONU and stays over a loss of signal.
+
+The no-offload attribute of a GEM port can not do this. It is fixed when
+the port is created and it stays when the daemon is gone.
+
+The block is stored before the flush. A driver that asked before the set
+read the generation earlier still and finds another one at the insert. A
+set by the owner while the block stands drops the flows again, which
+also serves another change of the rules. Another socket is refused with
+-EBUSY.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  34 +++++++
+ Documentation/networking/pon.rst     |  27 +++++-
+ include/net/pon/types.h              |   3 +
+ include/uapi/linux/pon.h             |   2 +
+ net/pon/pon-nl-gen.c                 |  15 ++++
+ net/pon/pon-nl-gen.h                 |   1 +
+ net/pon/pon.h                        |   2 +
+ net/pon/pon_nl.c                     |  38 ++++++++
+ net/pon/pon_offload.c                |  68 ++++++++++++--
+ net/pon/pon_omci.c                   |   6 +-
+ net/pon/tests/conduit.c              | 127 +++++++++++++++++++++++++++
+ net/pon/tests/fixture.c              |  14 ++-
+ net/pon/tests/nl.c                   |  98 +++++++++++++++++++++
+ net/pon/tests/omci.c                 |   4 +
+ net/pon/tests/pon_test.h             |   1 +
+ 15 files changed, 428 insertions(+), 12 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -316,6 +316,17 @@ attribute-sets:
+           Absent when the driver of a device in the gpon mode does not
+           report the assignment.
+         type: u32
++      -
++        name: offload-block
++        doc: |
++          1 while no flow of the device may be offloaded to a forwarding
++          engine, 0 otherwise. In a request, 1 sets the block and also drops
++          every offloaded flow of the device. A request with 1 while the
++          block stands drops them again. 0 ends the block. The block belongs
++          to the socket that set it and ends when that socket closes.
++        type: u32
++        checks:
++          max: 1
+   -
+     name: tcont
+     attributes:
+@@ -938,6 +949,7 @@ operations:
+             - enable
+             - disabled
+             - omcc-ready
++            - offload-block
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+@@ -1419,6 +1431,28 @@ operations:
+             - bcast-key
+         pre: pon-device-get-locked
+         post: pon-device-unlock
++    -
++      name: offload-block-set
++      doc: |
++        Keep every flow of a PON device in software, or end that. Set the
++        block for a rule that drops frames and that the kernel does not
++        know, for example the administrative lock of ITU-T G.988 (clause
++        A.1.6), because an offloaded flow passes no such rule. The flows are
++        gone when the request returns and none is offloaded while the block
++        stands. The block stays over every change of the activation state.
++        It ends with a request of 0 or when the socket that set it closes,
++        so a daemon that ends leaves no block behind. The end by a close
++        sends no dev-change-ntf. While another socket holds the block, a
++        request is refused with EBUSY.
++      attribute-set: dev
++      flags: [admin-perm]
++      do:
++        request:
++          attributes:
++            - id
++            - offload-block
++        pre: pon-device-get-locked
++        post: pon-device-unlock
+ 
+ mcast-groups:
+   list:
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -402,11 +402,34 @@ alloc-id that takes the channel. The call is not repeated for a conduit that
+ pairs or goes up later, so such a driver also opens a channel with the first
+ frame it is given for it.
+ 
++Keeping the flows in software
++=============================
++
++A forwarding engine behind the conduit can take a flow of the PON network
++devices. Its frames then pass no tc rule and no qdisc. Two settings keep flows
++in software. ``no-offload`` of a GEM port says that the frames of this port
++need a rule that the kernel does not know. It is fixed when the port is
++created. ``offload-block-set`` covers every flow of the device and can change
++at any time. A daemon uses it for a state that comes and goes, for example the
++administrative lock of G.988 clause A.1.6.
++
++A drop rule alone does not stop an offloaded flow. A flush alone does not
++either: the flow table offers the flow again as long as its frames arrive. So
++the block refuses every flow while it stands and drops those that are bound
++when it is set. The daemon installs its drop rule first and sets the block
++after it. To end the lock it removes the rule and then ends the block.
++
++The block belongs to the netlink socket that set it, as the OMCI channel
++belongs to the one that registered for it. It ends when that socket closes, so
++a daemon that crashes does not leave the offload blocked. It does not end with
++the session: a lock is a setting in the MIB of the ONU, which outlives a loss
++of signal. ``dev-get`` shows the block to every reader as ``offload-block``.
++
+ The driver of the forwarding engine asks ``pon_netdev_offload_blocked()`` for
+ the device a flow arrives on and ``pon_netdev_info_get()`` for the one it
+ leaves by. Both answers can be out of date as soon as the functions return,
+-because a GEM port, a mapper rule or a channel can change before the driver
+-binds the flow. The driver closes this gap with a generation:
++because a GEM port, a mapper rule, a channel or the block can change before the
++driver binds the flow. The driver closes this gap with a generation:
+ 
+ - ``flow_flush`` advances the generation in each call, also when it finds no
+   flow. It does this under the lock that protects the flow table of the
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -612,6 +612,8 @@ struct pon_conduit_ops {
+  *		     are reported from the middle of the PLOAM exchange that
+  *		     caused them. The conduit's engine may take a while to
+  *		     answer
++ * @offload_block_portid: netlink port id of the socket that keeps every flow
++ *			  in software, 0 when none does, changed with cmpxchg
+  * @omci_portid: netlink port id of the socket that owns the OMCI channel, 0
+  *		 when none does, changed with cmpxchg, because a socket that
+  *		 closes gives it up without the lock
+@@ -713,6 +715,7 @@ struct pon_dev {
+ 
+ 	struct pon_work alarm_work;
+ 	struct pon_work flow_flush_work;
++	u32 offload_block_portid;
+ 	u32 omci_portid;
+ 	struct sk_buff_head omci_rxq;
+ 	struct pon_work omci_rx_work;
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -170,6 +170,7 @@ enum {
+ 	PON_A_DEV_BCAST_KEY_INDEX,
+ 	PON_A_DEV_BCAST_KEY,
+ 	PON_A_DEV_OMCC_READY,
++	PON_A_DEV_OFFLOAD_BLOCK,
+ 
+ 	__PON_A_DEV_MAX,
+ 	PON_A_DEV_MAX = (__PON_A_DEV_MAX - 1)
+@@ -381,6 +382,7 @@ enum {
+ 	PON_CMD_ALARM_NTF,
+ 	PON_CMD_MSK_SET,
+ 	PON_CMD_BCAST_KEY_SET,
++	PON_CMD_OFFLOAD_BLOCK_SET,
+ 
+ 	__PON_CMD_MAX,
+ 	PON_CMD_MAX = (__PON_CMD_MAX - 1)
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -184,6 +184,12 @@ static const struct nla_policy pon_bcast_key_set_nl_policy[PON_A_DEV_BCAST_KEY +
+ 	[PON_A_DEV_BCAST_KEY] = NLA_POLICY_EXACT_LEN(16),
+ };
+ 
++/* PON_CMD_OFFLOAD_BLOCK_SET - do */
++static const struct nla_policy pon_offload_block_set_nl_policy[PON_A_DEV_OFFLOAD_BLOCK + 1] = {
++	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
++	[PON_A_DEV_OFFLOAD_BLOCK] = NLA_POLICY_MAX(NLA_U32, 1),
++};
++
+ /* Ops table for pon */
+ static const struct genl_split_ops pon_nl_ops[] = {
+ 	{
+@@ -395,6 +401,15 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.maxattr	= PON_A_DEV_BCAST_KEY,
+ 		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
+ 	},
++	{
++		.cmd		= PON_CMD_OFFLOAD_BLOCK_SET,
++		.pre_doit	= pon_device_get_locked,
++		.doit		= pon_nl_offload_block_set_doit,
++		.post_doit	= pon_device_unlock,
++		.policy		= pon_offload_block_set_nl_policy,
++		.maxattr	= PON_A_DEV_OFFLOAD_BLOCK,
++		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
++	},
+ };
+ 
+ static const struct genl_multicast_group pon_nl_mcgrps[] = {
+--- a/net/pon/pon-nl-gen.h
++++ b/net/pon/pon-nl-gen.h
+@@ -44,6 +44,7 @@ int pon_nl_alarm_get_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_alarm_get_dumpit(struct sk_buff *skb, struct netlink_callback *cb);
+ int pon_nl_msk_set_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info);
++int pon_nl_offload_block_set_doit(struct sk_buff *skb, struct genl_info *info);
+ 
+ enum {
+ 	PON_NLGRP_MGMT,
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -203,6 +203,8 @@ int pon_flow_block_setup(struct pon_dev *pdev,
+ void pon_conduit_flow_flush(struct pon_dev *pdev, u16 gem);
+ void pon_offload_init(struct pon_dev *pdev);
+ void pon_offload_flush_sched(struct pon_dev *pdev);
++bool pon_offload_blocked(struct pon_dev *pdev);
++int pon_offload_block_set(struct pon_dev *pdev, u32 portid, bool on);
+ 
+ void pon_tc_rebind(struct pon_dev *pdev);
+ void pon_tc_alloc_bound(struct pon_dev *pdev, u32 alloc_id);
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -420,6 +420,10 @@ pon_nl_dev_fill(struct pon_dev *pdev, struct sk_buff *rsp,
+ 	    nla_put_u32(rsp, PON_A_DEV_OMCC_READY, omcc_ready))
+ 		goto err_cancel_msg;
+ 
++	if (nla_put_u32(rsp, PON_A_DEV_OFFLOAD_BLOCK,
++			pon_offload_blocked(pdev)))
++		goto err_cancel_msg;
++
+ 	genlmsg_end(rsp, hdr);
+ 	return 0;
+ 
+@@ -2742,6 +2746,40 @@ int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info)
+ 	return err;
+ }
+ 
++/**
++ * pon_nl_offload_block_set_doit() - handle PON_CMD_OFFLOAD_BLOCK_SET
++ * @skb: the request
++ * @info: the request info, user_ptr[0] holds the device
++ *
++ * Sets or ends the block of the offload through pon_offload_block_set() for
++ * the socket that sent the request. A PON_CMD_DEV_CHANGE_NTF follows on
++ * success.
++ *
++ * Context: Called with the device lock held by pon_device_get_locked().
++ * Return: 0, -EINVAL without the block attribute, or -EBUSY while another
++ * socket holds the block.
++ */
++int pon_nl_offload_block_set_doit(struct sk_buff *skb, struct genl_info *info)
++{
++	struct nlattr *on = info->attrs[PON_A_DEV_OFFLOAD_BLOCK];
++	struct pon_dev *pdev = info->user_ptr[0];
++	int err;
++
++	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_OFFLOAD_BLOCK))
++		return -EINVAL;
++
++	err = pon_offload_block_set(pdev, info->snd_portid, nla_get_u32(on));
++	if (err) {
++		NL_SET_ERR_MSG(info->extack,
++			       "another socket blocks the offload");
++		return err;
++	}
++
++	pon_nl_notify_dev(pdev, PON_CMD_DEV_CHANGE_NTF);
++
++	return 0;
++}
++
+ #if IS_ENABLED(CONFIG_KUNIT)
+ /**
+  * pon_nl_family_get() - the pon generic netlink family
+--- a/net/pon/pon_offload.c
++++ b/net/pon/pon_offload.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (C) 2026 John Crispin <john@phrozen.org> */
+ 
++#include <kunit/visibility.h>
++#include <linux/atomic.h>
+ #include <linux/netdevice.h>
+ #include <linux/rcupdate.h>
+ #include <net/pon.h>
+@@ -42,6 +44,52 @@ void pon_offload_flush_sched(struct pon_dev *pdev)
+ 	pon_work_queue(pdev, &pdev->flow_flush_work);
+ }
+ 
++/**
++ * pon_offload_blocked() - whether a socket keeps the flows in software
++ * @pdev:	PON device structure
++ *
++ * Context: Any context.
++ * Return: true while a socket holds the block that pon_offload_block_set()
++ * sets, false otherwise.
++ */
++bool pon_offload_blocked(struct pon_dev *pdev)
++{
++	return READ_ONCE(pdev->offload_block_portid);
++}
++EXPORT_SYMBOL_IF_KUNIT(pon_offload_blocked);
++
++/**
++ * pon_offload_block_set() - keep every flow of an instance in software
++ * @pdev:	PON device structure
++ * @portid:	netlink port id of the socket that asks
++ * @on:		true to set the block, false to end it
++ *
++ * The block belongs to the socket of @portid. Setting it, also again while
++ * that socket holds it, drops the offloaded flows of every GEM port. Ending
++ * it when no socket holds it does nothing. pon_omci_netlink_notify() ends
++ * the block when the socket closes.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -EBUSY when another socket holds the block.
++ */
++int pon_offload_block_set(struct pon_dev *pdev, u32 portid, bool on)
++{
++	u32 owner;
++
++	lockdep_assert_held(&pdev->lock);
++
++	owner = cmpxchg(&pdev->offload_block_portid, on ? 0 : portid,
++			on ? portid : 0);
++	if (owner && owner != portid)
++		return -EBUSY;
++
++	if (on)
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++
++	return 0;
++}
++EXPORT_SYMBOL_IF_KUNIT(pon_offload_block_set);
++
+ /**
+  * pon_offload_dev_lock() - find and lock the instance of a PON network device
+  * @dev:	a network device
+@@ -136,10 +184,10 @@ static int pon_offload_gem_id(struct pon_dev *pdev, struct net_device *dev,
+  * flow on the GEM port its own frames take.
+  *
+  * Return: 0, -ENODEV when @dev is not a PON network device, -EOPNOTSUPP
+- * without a key for a mapper or when the GEM port refuses to be offloaded,
+- * -ENOENT when no rule takes it or the GEM port is gone, -ENOLINK while that
+- * GEM port has no transmit channel, or -ENETDOWN outside O5 or without a
+- * conduit.
++ * without a key for a mapper, while pon_offload_block_set() keeps the flows
++ * in software or when the GEM port refuses to be offloaded, -ENOENT when no
++ * rule takes it or the GEM port is gone, -ENOLINK while that GEM port has no
++ * transmit channel, or -ENETDOWN outside O5 or without a conduit.
+  */
+ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+ 			struct pon_netdev_info *info)
+@@ -169,7 +217,7 @@ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+ 		goto out;
+ 	}
+ 
+-	if (gem->cfg.no_offload) {
++	if (pon_offload_blocked(pdev) || gem->cfg.no_offload) {
+ 		ret = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+@@ -234,6 +282,9 @@ static bool pon_offload_map_blocked(struct pon_dev *pdev, u32 ifindex)
+  * reach and only those. A port that no rule names is reached through its
+  * own network device. It is that device's answer rather than this one's.
+  *
++ * While pon_offload_block_set() keeps the flows in software, the answer is
++ * true for every PON network device of the instance.
++ *
+  * Ask this of the device a flow arrives on. For the device it leaves by,
+  * pon_netdev_info_get() answers for one port.
+  *
+@@ -241,9 +292,9 @@ static bool pon_offload_map_blocked(struct pon_dev *pdev, u32 ifindex)
+  */
+ bool pon_netdev_offload_blocked(struct net_device *dev)
+ {
+-	bool blocked = false;
+ 	struct pon_dev *pdev;
+ 	struct pon_gem *gem;
++	bool blocked;
+ 	u32 ifindex;
+ 	u16 gem_id;
+ 
+@@ -251,6 +302,10 @@ bool pon_netdev_offload_blocked(struct net_device *dev)
+ 	if (!pdev)
+ 		return false;
+ 
++	blocked = pon_offload_blocked(pdev);
++	if (blocked)
++		goto out;
++
+ 	if (!pon_gem_netdev_id(dev, &gem_id)) {
+ 		gem = pon_gem_find(pdev, gem_id);
+ 		blocked = gem && gem->cfg.no_offload;
+@@ -259,6 +314,7 @@ bool pon_netdev_offload_blocked(struct net_device *dev)
+ 		blocked = pon_offload_map_blocked(pdev, ifindex);
+ 	}
+ 
++out:
+ 	pon_offload_dev_unlock(pdev);
+ 
+ 	return blocked;
+--- a/net/pon/pon_omci.c
++++ b/net/pon/pon_omci.c
+@@ -295,13 +295,14 @@ int pon_omci_register(struct pon_dev *pdev, u32 portid)
+ EXPORT_SYMBOL_IF_KUNIT(pon_omci_register);
+ 
+ /**
+- * pon_omci_netlink_notify() - release the OMCI channels of a closed socket
++ * pon_omci_netlink_notify() - release what a closed socket owned
+  * @nb:		the notifier block
+  * @state:	what happened to the socket
+  * @data:	struct netlink_notify of the socket
+  *
+  * Runs when a netlink socket is released. Every device in the netns of the
+- * socket that it owned the OMCI channel of loses its owner.
++ * socket that it owned the OMCI channel of loses its owner. A block of the
++ * offload that the socket set with pon_offload_block_set() ends.
+  *
+  * Return: NOTIFY_DONE.
+  */
+@@ -320,6 +321,7 @@ VISIBLE_IF_KUNIT int pon_omci_netlink_notify(struct notifier_block *nb,
+ 		if (!net_eq(dev_net(pdev->main_netdev), notify->net))
+ 			continue;
+ 		cmpxchg(&pdev->omci_portid, notify->portid, 0);
++		cmpxchg(&pdev->offload_block_portid, notify->portid, 0);
+ 	}
+ 	rcu_read_unlock();
+ 
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -3074,6 +3074,130 @@ static void t_main_blocked(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
+ }
+ 
++/**
++ * t_offload_block_set() - set or end the block of the offload
++ * @ctx:	the test context
++ * @portid:	the netlink port id of the socket that asks
++ * @on:		whether the block is set
++ *
++ * Context: Takes @ctx->pdev->lock.
++ * Return: what pon_offload_block_set() answered.
++ */
++static int t_offload_block_set(struct pon_test_ctx *ctx, u32 portid, bool on)
++{
++	int ret;
++
++	mutex_lock(&ctx->pdev->lock);
++	ret = pon_offload_block_set(ctx->pdev, portid, on);
++	mutex_unlock(&ctx->pdev->lock);
++
++	return ret;
++}
++
++/**
++ * t_block_expect() - check whether the flows of a device stay in software
++ * @ctx:	the test context
++ * @dev:	a PON network device
++ * @blocked:	whether the block stands
++ *
++ * pon_netdev_info_get() for @dev and pon_netdev_rx_tag_get() for @dev and
++ * for the data interface must answer -EOPNOTSUPP while the block stands and
++ * 0 otherwise.
++ */
++static void t_block_expect(struct pon_test_ctx *ctx, struct net_device *dev,
++			   bool blocked)
++{
++	t_info_expect(ctx, dev, blocked ? -EOPNOTSUPP : 0);
++	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(dev), blocked);
++	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(ctx->netdev),
++			blocked);
++}
++
++/**
++ * t_offload_gem_new() - prepare an active device with a GEM network device
++ * @test:	the test
++ *
++ * Pairs a conduit, adds the test T-CONT and GEM port, binds the alloc-id,
++ * activates the device and waits for its work.
++ *
++ * Return: the GEM network device of T_GEM_ID.
++ */
++static struct net_device *t_offload_gem_new(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_bind(ctx, T_TCONT_ALLOC_ID);
++	pon_test_activate(ctx);
++	pon_test_work_flush(ctx->pdev);
++
++	return pon_test_gem_link_new(test, T_GEM_ID);
++}
++
++static void pon_offload_block_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	unsigned int generation;
++	struct net_device *dev;
++
++	dev = t_offload_gem_new(test);
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, false),
++			0);
++
++	generation = ctx->conduit_flushes;
++	t_block_expect(ctx, dev, false);
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, generation + 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	t_block_expect(ctx, dev, true);
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, generation + 2);
++	t_block_expect(ctx, dev, true);
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, false),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, generation + 2);
++	t_block_expect(ctx, dev, false);
++}
++
++static void pon_offload_block_owner_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++	unsigned int flushes;
++
++	dev = t_offload_gem_new(test);
++	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, true), 0);
++	flushes = ctx->conduit_flushes;
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID + 1, true),
++			-EBUSY);
++	KUNIT_EXPECT_EQ(test,
++			t_offload_block_set(ctx, T_OMCI_PORTID + 1, false),
++			-EBUSY);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes);
++	t_block_expect(ctx, dev, true);
++}
++
++static void pon_offload_block_session_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++
++	dev = t_offload_gem_new(test);
++	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, T_OMCI_PORTID, true), 0);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O1);
++	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++
++	pon_test_activate(ctx);
++	t_block_expect(ctx, dev, true);
++}
++
+ static void pon_offload_info_conduit_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3252,6 +3376,9 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_ets_dealloc_unset_test),
+ 	KUNIT_CASE(pon_offload_info_state_test),
+ 	KUNIT_CASE(pon_offload_info_no_channel_test),
++	KUNIT_CASE(pon_offload_block_test),
++	KUNIT_CASE(pon_offload_block_owner_test),
++	KUNIT_CASE(pon_offload_block_session_test),
+ 	KUNIT_CASE(pon_offload_info_conduit_test),
+ 	KUNIT_CASE(pon_offload_unregistering_test),
+ 	KUNIT_CASE(pon_flow_block_no_op_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -1069,8 +1069,7 @@ void pon_test_exit(struct kunit *test)
+ 
+ 	if (ctx->conduit)
+ 		pon_test_conduit_destroy(ctx->conduit);
+-	if (ctx->nl_file)
+-		__fput_sync(ctx->nl_file);
++	pon_test_nl_close(ctx);
+ 	if (!ctx->unregistered)
+ 		pon_dev_unregister(ctx->pdev);
+ 	pon_test_netdev_destroy(ctx->netdev);
+@@ -1895,6 +1894,17 @@ int pon_test_nl_open(struct kunit *test)
+ 	return 0;
+ }
+ 
++/**
++ * pon_test_nl_close() - close the netlink socket of a test, if it is open
++ * @ctx:	the test context
++ */
++void pon_test_nl_close(struct pon_test_ctx *ctx)
++{
++	if (ctx->nl_file)
++		__fput_sync(ctx->nl_file);
++	ctx->nl_file = NULL;
++}
++
+ /**
+  * pon_test_nl_join() - join a multicast group of the pon family
+  * @ctx:	the test context
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -3357,6 +3357,96 @@ static int t_bcast_key_set(struct pon_test_ctx *ctx, u32 index, int fill)
+ 	return t_request(ctx, skb);
+ }
+ 
++/**
++ * t_offload_block_set() - send offload-block-set
++ * @ctx:	the test context
++ * @on:		the value of the block attribute
++ *
++ * Return: what t_request() answered.
++ */
++static int t_offload_block_set(struct pon_test_ctx *ctx, u32 on)
++{
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_OFFLOAD_BLOCK_SET);
++
++	t_put_u32(ctx, skb, PON_A_DEV_OFFLOAD_BLOCK, on);
++
++	return t_request(ctx, skb);
++}
++
++/**
++ * t_offload_block_expect() - check the block of the offload
++ * @ctx:	the test context
++ * @on:		whether the block stands
++ *
++ * dev-get must report @on. pon_netdev_rx_tag_get() for the data interface
++ * must answer -EOPNOTSUPP while the block stands and 0 otherwise.
++ */
++static void t_offload_block_expect(struct pon_test_ctx *ctx, u32 on)
++{
++	struct nlattr *tb[PON_A_DEV_MAX + 1];
++
++	t_dev_get(ctx, tb);
++	KUNIT_EXPECT_EQ(ctx->test, t_u32(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), on);
++	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(ctx->netdev), on);
++}
++
++static void pon_nl_offload_block_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct nlmsghdr *ntf;
++	struct nlattr **tb;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	KUNIT_ASSERT_EQ(test, pon_test_nl_join(ctx, PON_NLGRP_MGMT), 0);
++	t_offload_block_expect(ctx, 0);
++
++	KUNIT_EXPECT_EQ(test,
++			t_request(ctx, t_msg(ctx, PON_CMD_OFFLOAD_BLOCK_SET)),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, 2), -ERANGE);
++	KUNIT_EXPECT_NULL(test, pon_test_nl_ntf(ctx, PON_CMD_DEV_CHANGE_NTF));
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, 1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	t_offload_block_expect(ctx, 1);
++	ntf = pon_test_nl_ntf(ctx, PON_CMD_DEV_CHANGE_NTF);
++	KUNIT_ASSERT_NOT_NULL(test, ntf);
++	tb = t_parse(ctx, ntf, PON_A_DEV_MAX);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), 1);
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	t_offload_block_expect(ctx, 0);
++}
++
++static void pon_nl_offload_block_busy_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	mutex_lock(&ctx->pdev->lock);
++	KUNIT_EXPECT_EQ(test, pon_offload_block_set(ctx->pdev,
++						    ctx->nl_portid + 1, true),
++			0);
++	mutex_unlock(&ctx->pdev->lock);
++
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, 1), -EBUSY);
++	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, 0), -EBUSY);
++	t_offload_block_expect(ctx, 1);
++}
++
++static void pon_nl_offload_block_close_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_offload_block_set(ctx, 1), 0);
++	KUNIT_EXPECT_TRUE(test, pon_netdev_offload_blocked(ctx->netdev));
++
++	pon_test_nl_close(ctx);
++	KUNIT_EXPECT_FALSE(test, pon_netdev_offload_blocked(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->pdev->offload_block_portid), 0);
++}
++
+ static void pon_nl_msk_set_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3568,6 +3658,11 @@ static void pon_nl_policy_one_byte_test(struct kunit *test)
+ 					 PON_A_DEV_ENABLE), -EINVAL);
+ 	KUNIT_EXPECT_EQ(test, ctx->enables, 0);
+ 
++	KUNIT_EXPECT_EQ(test,
++			t_one_byte(ctx, t_msg(ctx, PON_CMD_OFFLOAD_BLOCK_SET),
++				   PON_A_DEV_OFFLOAD_BLOCK), -EINVAL);
++	t_offload_block_expect(ctx, 0);
++
+ 	skb = t_msg(ctx, PON_CMD_GEM_NEW);
+ 	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
+ 	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
+@@ -4484,6 +4579,9 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_policy_obj_test),
+ 	KUNIT_CASE(pon_nl_policy_one_byte_test),
+ 	KUNIT_CASE(pon_nl_dump_filter_resume_test),
++	KUNIT_CASE(pon_nl_offload_block_test),
++	KUNIT_CASE(pon_nl_offload_block_busy_test),
++	KUNIT_CASE(pon_nl_offload_block_close_test),
+ 	KUNIT_CASE(pon_nl_msk_set_test),
+ 	KUNIT_CASE(pon_nl_msk_set_no_op_test),
+ 	KUNIT_CASE(pon_nl_bcast_key_set_test),
+--- a/net/pon/tests/omci.c
++++ b/net/pon/tests/omci.c
+@@ -176,6 +176,8 @@ static void pon_omci_release_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, pon_omci_register(ctx->pdev, T_OMCI_PORTID), 0);
+ 	KUNIT_EXPECT_EQ(test, pon_omci_register(ctx->pdev, T_OMCI_PORTID + 1),
+ 			-EBUSY);
++	KUNIT_EXPECT_EQ(test, pon_offload_block_set(ctx->pdev, T_OMCI_PORTID,
++						    true), 0);
+ 	mutex_unlock(&ctx->pdev->lock);
+ 
+ 	t_omci_release(net, T_OMCI_PORTID + 1, NETLINK_GENERIC,
+@@ -187,10 +189,12 @@ static void pon_omci_release_test(struct kunit *test)
+ 		t_omci_release(other, T_OMCI_PORTID, NETLINK_GENERIC,
+ 			       NETLINK_URELEASE);
+ 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->pdev->omci_portid), T_OMCI_PORTID);
++	KUNIT_EXPECT_TRUE(test, pon_offload_blocked(ctx->pdev));
+ 
+ 	t_omci_release(net, T_OMCI_PORTID, NETLINK_GENERIC,
+ 		       NETLINK_URELEASE);
+ 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->pdev->omci_portid), 0);
++	KUNIT_EXPECT_FALSE(test, pon_offload_blocked(ctx->pdev));
+ 
+ 	mutex_lock(&ctx->pdev->lock);
+ 	KUNIT_EXPECT_EQ(test, pon_omci_register(ctx->pdev, T_OMCI_PORTID + 1),
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -241,6 +241,7 @@ int pon_test_mac_node_add(struct kunit *test, struct device *dev,
+ 			  const struct software_node *node);
+ 
+ int pon_test_nl_open(struct kunit *test);
++void pon_test_nl_close(struct pon_test_ctx *ctx);
+ int pon_test_nl_join(struct pon_test_ctx *ctx, unsigned int group);
+ struct sk_buff *pon_test_nl_new(struct pon_test_ctx *ctx, u8 cmd, u16 flags);
+ int pon_test_nl_request(struct pon_test_ctx *ctx, struct sk_buff *skb,

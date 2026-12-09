@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Tue, 29 Sep 2026 10:29:00 +0200
+Subject: [PATCH] net: add a PON device pointer to struct net_device
+
+A PON device attaches to the Ethernet device whose rings carry its
+frames (the conduit), to its data interface and to the GEM and
+gem-mapper network devices that stack on the data interface. Give
+struct net_device the pointer, beside the other subsystem pointers, as
+an RCU pointer under CONFIG_PON.
+
+Nothing sets the pointer yet. The PON core and its accessor,
+netdev_uses_pon(), follow.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/linux/netdevice.h | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -72,6 +72,7 @@ struct wireless_dev;
+ /* 802.15.4 specific */
+ struct wpan_dev;
+ struct mpls_dev;
++struct pon_dev;
+ /* UDP Tunnel offloads */
+ struct udp_tunnel_info;
+ struct udp_tunnel_nic_info;
+@@ -1934,6 +1935,9 @@ enum netdev_reg_state {
+  *	@mpls_ptr:	mpls_dev struct pointer
+  *	@mctp_ptr:	MCTP specific data
+  *	@psp_dev:	PSP crypto device registered for this netdev
++ *	@pon_dev:	PON device that uses this netdev as conduit, data
++ *			interface, GEM network device or gem-mapper network
++ *			device
+  *
+  *	@dev_addr:	Hw address (before bcast,
+  *			because most packets are unicast)
+@@ -2347,6 +2351,9 @@ struct net_device {
+ #if IS_ENABLED(CONFIG_INET_PSP)
+ 	struct psp_dev __rcu	*psp_dev;
+ #endif
++#if IS_ENABLED(CONFIG_PON)
++	struct pon_dev __rcu	*pon_dev;
++#endif
+ 
+ /*
+  * Cache lines mostly used on receive path (including eth_type_trans())

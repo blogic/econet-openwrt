@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 17:08:21 +0100
+Subject: [PATCH] net: pon: report the downstream FEC of a GPON device
+
+pon_dev_fec_param() answers for XGS-PON only, where the downstream FEC
+is always on and follows from the mode. A G-PON OLT turns the
+downstream FEC on and off for the whole PON. It says so in the most
+significant bit of the Ident field of every downstream frame (ITU-T
+G.984.3 clause 8.1.3.2) and the ONU follows.
+
+The receiver that reads the Ident field is the PHY, so the PON PCS is
+where the answer is. Add the member fec to struct pon_pcs_state. A PCS
+sets it while the frames it is synchronized to carry the FEC
+indication.
+
+For a device in the GPON mode pon_dev_fec_param() now reads the state
+of the attached PCS. The configured encoding is automatic. The active
+encoding is Reed-Solomon, off, or none while the receiver has no
+sync. A GPON device without a PON PCS still answers -EOPNOTSUPP.
+
+The upstream FEC of a G-PON ONU is a setting per ONU that the OLT
+makes over the OMCI. ethtool has one FEC parameter per interface, so
+the upstream direction is not reported here.
+
+An alternative was a callback of the MAC driver. A MAC that does not
+decode the downstream frames itself would only forward the question
+to its PHY, which the core can ask directly.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/net/pon/pcs.h |  5 +++++
+ net/pon/pon_state.c   | 48 +++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 49 insertions(+), 4 deletions(-)
+
+--- a/include/net/pon/pcs.h
++++ b/include/net/pon/pcs.h
+@@ -20,10 +20,15 @@ struct pon_pcs;
+  *	  Re-Sync state of ITU-T G.9807.1 clause C.10.1.1.3, where LODS is not
+  *	  declared (Table C.14.3), or in the Sync state of ITU-T G.984.3 clause
+  *	  8.1.3.1, false without @signal
++ * @fec: the downstream frames say that they are FEC encoded, false without
++ *	 @sync. For a mode whose OLT turns the downstream FEC on and off, as
++ *	 the Ident field of ITU-T G.984.3 clause 8.1.3.2 tells a G-PON ONU. A
++ *	 PCS of another mode leaves it false
+  */
+ struct pon_pcs_state {
+ 	bool signal;
+ 	bool sync;
++	bool fec;
+ };
+ 
+ /**
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -481,6 +481,42 @@ void pon_dev_fec_stats(struct pon_dev *pdev, struct ethtool_fec_stats *stats)
+ }
+ EXPORT_SYMBOL_GPL(pon_dev_fec_stats);
+ 
++/**
++ * pon_dev_fec_param_gpon() - the downstream FEC of a GPON device
++ * @pdev:	PON device structure
++ * @fec:	filled with the configured and the active encoding
++ *
++ * A G-PON OLT turns the downstream FEC, RS(255,239), on and off for the
++ * whole PON and says so in the Ident field of every downstream frame (ITU-T
++ * G.984.3 clause 8.1.3.2). The ONU follows, so the configured encoding is
++ * automatic. The active encoding is what the attached PON PCS reads from the
++ * frames: Reed-Solomon, off, or none while the receiver has no sync.
++ *
++ * Context: Called with @pdev->lock held. May sleep.
++ * Return: 0, or -EOPNOTSUPP without a PON PCS.
++ */
++static int pon_dev_fec_param_gpon(struct pon_dev *pdev,
++				  struct ethtool_fecparam *fec)
++{
++	struct pon_pcs_state state = {};
++
++	if (!pdev->pcs)
++		return -EOPNOTSUPP;
++
++	if (pdev->pcs->ops->pcs_get_state(pdev->pcs, &state))
++		state = (struct pon_pcs_state){};
++
++	fec->fec = ETHTOOL_FEC_AUTO;
++	if (!state.sync)
++		fec->active_fec = ETHTOOL_FEC_NONE;
++	else if (state.fec)
++		fec->active_fec = ETHTOOL_FEC_RS;
++	else
++		fec->active_fec = ETHTOOL_FEC_OFF;
++
++	return 0;
++}
++
+ /**
+  * pon_dev_fec_param() - the downstream FEC in use, for ethtool
+  * @pdev:	PON device structure
+@@ -490,11 +526,12 @@ EXPORT_SYMBOL_GPL(pon_dev_fec_stats);
+  * downstream FEC is RS(248,216) and is configured on for every ONU
+  * (G.9807.1 clause C.10.1.3), so the encoding follows from the mode alone
+  * and is active once the receiver has left O1. Before the driver's first
+- * report the state is unknown and the encoding counts as inactive. Takes the
+- * instance lock, so not for the instance's own context.
++ * report the state is unknown and the encoding counts as inactive. In GPON
++ * the OLT decides and pon_dev_fec_param_gpon() answers from the attached PON
++ * PCS. Takes the instance lock, so not for the instance's own context.
+  *
+- * Return: 0, or -EOPNOTSUPP for a mode whose downstream FEC the OLT
+- * controls, which no driver reports yet.
++ * Return: 0, or -EOPNOTSUPP for a GPON device without a PON PCS and for
++ * every other mode whose downstream FEC the OLT controls.
+  */
+ int pon_dev_fec_param(struct pon_dev *pdev, struct ethtool_fecparam *fec)
+ {
+@@ -507,6 +544,9 @@ int pon_dev_fec_param(struct pon_dev *pdev, struct ethtool_fecparam *fec)
+ 		fec->active_fec = pdev->ploam > PON_PLOAM_STATE_O1 ?
+ 				  ETHTOOL_FEC_RS : ETHTOOL_FEC_NONE;
+ 		break;
++	case PON_MODE_GPON:
++		err = pon_dev_fec_param_gpon(pdev, fec);
++		break;
+ 	default:
+ 		err = -EOPNOTSUPP;
+ 		break;

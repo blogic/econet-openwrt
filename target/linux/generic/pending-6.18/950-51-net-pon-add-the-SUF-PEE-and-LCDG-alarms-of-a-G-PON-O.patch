@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:56 +0100
+Subject: [PATCH] net: pon: add the SUF, PEE and LCDG alarms of a G-PON ONU
+
+ITU-T G.984.3 clause 11.1.2 lists the defects that a GPON ONU detects.
+The core knows one alarm, lods. Three more of the list are levels that
+nothing else in the API shows:
+
+- SUF, start-up failure: the ranging of the ONU failed, until a ranging
+  succeeds. The activation state alone goes from O3 to O2 and back every
+  10 seconds, which looks the same as an ONU that has just started.
+- PEE, physical equipment error: the OLT says with the
+  Physical_Equipment_Error message that it cannot send GEM and OMCC
+  frames. The defect ends after 3 seconds without the message.
+- LCDG, loss of GEM channel delineation: the GEM delineation state
+  machine of clause 8.3.2 lost the delineation. The ONU cancels it
+  when the machine has the delineation again. The action is a
+  Loss_of_phy_layer notification.
+
+Add suf, pee and lcdg to the alarm enum, in this order. A driver
+reports them with pon_dev_alarm_set(), as every alarm. Only a device in
+the gpon mode raises them. ITU-T G.9807.1 Table C.14.3 has no LCDG
+defect.
+
+The other defects of the clause stay out. DIS is the state O7. DACT is
+the state O2 with the counter rx-deactivate-onu-id. SF and SD come from
+the gtc counters. MEM has no cancellation condition, so it is no level.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 21 ++++++++++++++
+ Documentation/networking/pon.rst     | 17 ++++++------
+ include/net/pon/types.h              |  2 +-
+ include/uapi/linux/pon.h             | 14 ++++++++++
+ net/pon/tests/nl.c                   | 41 ++++++++++++++++++++++++++++
+ net/pon/tests/state.c                | 22 +++++++++++++++
+ 6 files changed, 108 insertions(+), 9 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -155,6 +155,27 @@ definitions:
+           For a device in the gpon mode it is the state machine of ITU-T
+           G.984.3 clause 8.1.3.1 and the alarm covers both LOS and LOF of
+           clause 11.1.2.
++      -
++        name: suf
++        doc: |
++          Start-up failure of ITU-T G.984.3 clause 11.1.2: timer TO1 expired
++          before the ONU was ranged. The alarm ends when the ONU enters O5 or
++          when the link is stopped. Only a device in the gpon mode raises it.
++      -
++        name: pee
++        doc: |
++          Physical equipment error of ITU-T G.984.3 clause 11.1.2: the OLT
++          sent the Physical_Equipment_Error message, because it cannot send
++          GEM frames and OMCC frames. The alarm ends after 3 s without the
++          message or when the ONU loses its ONU-ID. Only a device in the gpon
++          mode raises it.
++      -
++        name: lcdg
++        doc: |
++          Loss of GEM channel delineation of ITU-T G.984.3 clause 11.1.2: the
++          GEM delineation state machine of clause 8.3.2 lost the delineation.
++          The alarm ends when the machine has the delineation again or when
++          the link is stopped. Only a device in the gpon mode raises it.
+   -
+     type: enum
+     name: tc-stats-group
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -15,14 +15,15 @@ the windows the OLT grants it.
+ 
+ The subsystem implements ITU-T G.9807.1 (XGS-PON) and ITU-T G.984.3 (GPON).
+ Each has its PLOAM codec, its identifier ranges and its activation state
+-table. The one alarm, loss of downstream synchronization, stands for LODS of
+-G.9807.1 and for LOS and LOF of G.984.3 clause 11.1.2. The uapi also
+-names the mode of G.987 (XG-PON). A device in that mode gets the ranges and
+-the table of G.9807.1, without the GEM port IDs 1021 and 1022, which Table
+-C.6.6 keeps from an XG-PON ONU. A device lists the modes it supports in its
+-capabilities. The core refuses any other mode. The subsystem does not cover
+-EPON, which is IEEE
+-802.3ah and a different access method.
++table. The alarm ``lods``, loss of downstream synchronization, stands for LODS
++of G.9807.1 and for LOS and LOF of G.984.3 clause 11.1.2. The alarms ``suf``
++(start-up failure), ``pee`` (physical equipment error) and ``lcdg`` (loss of
++GEM channel delineation) are those of the same clause and only a GPON device
++raises them. The uapi also names the mode of G.987 (XG-PON). A device in that
++mode gets the ranges and the table of G.9807.1, without the GEM port IDs 1021
++and 1022, which Table C.6.6 keeps from an XG-PON ONU. A device lists the modes
++it supports in its capabilities. The core refuses any other mode. The subsystem
++does not cover EPON, which is IEEE 802.3ah and a different access method.
+ 
+ The ranges of the alloc-ids and the GEM port IDs depend on the mode. So the
+ core answers ``-EBUSY`` to a ``dev-set`` that changes the mode while the device
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -23,7 +23,7 @@ struct pon_dev;
+ struct pon_pcs;
+ struct pon_work;
+ 
+-#define PON_ALARM_COUNT		(PON_ALARM_LODS + 1)
++#define PON_ALARM_COUNT		(PON_ALARM_LCDG + 1)
+ #define PON_TX_CHANNELS		(U8_MAX + 1)
+ 
+ /* Every GEM port, where one GEM port id is asked for. 65535 is never one. */
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -125,9 +125,23 @@ enum pon_gem_key_ring {
+  *   synchronization state machine is in the Hunt or Pre-Sync state. For a
+  *   device in the gpon mode it is the state machine of ITU-T G.984.3 clause
+  *   8.1.3.1 and the alarm covers both LOS and LOF of clause 11.1.2.
++ * @PON_ALARM_SUF: Start-up failure of ITU-T G.984.3 clause 11.1.2: timer TO1
++ *   expired before the ONU was ranged. The alarm ends when the ONU enters O5
++ *   or when the link is stopped. Only a device in the gpon mode raises it.
++ * @PON_ALARM_PEE: Physical equipment error of ITU-T G.984.3 clause 11.1.2: the
++ *   OLT sent the Physical_Equipment_Error message, because it cannot send GEM
++ *   frames and OMCC frames. The alarm ends after 3 s without the message or
++ *   when the ONU loses its ONU-ID. Only a device in the gpon mode raises it.
++ * @PON_ALARM_LCDG: Loss of GEM channel delineation of ITU-T G.984.3 clause
++ *   11.1.2: the GEM delineation state machine of clause 8.3.2 lost the
++ *   delineation. The alarm ends when the machine has the delineation again or
++ *   when the link is stopped. Only a device in the gpon mode raises it.
+  */
+ enum pon_alarm {
+ 	PON_ALARM_LODS,
++	PON_ALARM_SUF,
++	PON_ALARM_PEE,
++	PON_ALARM_LCDG,
+ };
+ 
+ /**
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -2790,6 +2790,46 @@ static void pon_nl_alarm_ntf_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_ALARM_ALARMS]), 0);
+ }
+ 
++static void pon_nl_alarm_gpon_test(struct kunit *test)
++{
++	struct nlattr *tb[PON_A_ALARM_MAX + 1];
++	struct pon_test_ctx *ctx = test->priv;
++	struct nlattr **ntf_tb;
++	struct nlmsghdr *ntf;
++
++	KUNIT_ASSERT_EQ(test, pon_test_nl_join(ctx, PON_NLGRP_STATE), 0);
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_SUF, true);
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_PEE, true);
++	pon_test_work_flush(ctx->pdev);
++	ntf = pon_test_nl_ntf(ctx, PON_CMD_ALARM_NTF);
++	KUNIT_ASSERT_NOT_NULL(test, ntf);
++	ntf_tb = t_parse(ctx, ntf, PON_A_ALARM_MAX);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, ntf_tb[PON_A_ALARM_ALARMS]),
++			BIT(PON_ALARM_SUF) | BIT(PON_ALARM_PEE));
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_SUF, false);
++	pon_test_work_flush(ctx->pdev);
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_ALARM_GET, tb,
++					   PON_A_ALARM_MAX), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_ALARM_ALARMS]),
++			BIT(PON_ALARM_PEE));
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_LCDG, true);
++	pon_test_work_flush(ctx->pdev);
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_ALARM_GET, tb,
++					   PON_A_ALARM_MAX), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_ALARM_ALARMS]),
++			BIT(PON_ALARM_PEE) | BIT(PON_ALARM_LCDG));
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_LCDG, false);
++	pon_test_work_flush(ctx->pdev);
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_ALARM_GET, tb,
++					   PON_A_ALARM_MAX), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_ALARM_ALARMS]),
++			BIT(PON_ALARM_PEE));
++}
++
+ static void pon_nl_ploam_ntf_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4674,6 +4714,7 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_omcc_gpon_reactivation_test),
+ 	KUNIT_CASE(pon_nl_omcc_gpon_no_op_test),
+ 	KUNIT_CASE(pon_nl_alarm_ntf_test),
++	KUNIT_CASE(pon_nl_alarm_gpon_test),
+ 	KUNIT_CASE(pon_nl_ploam_ntf_test),
+ 	KUNIT_CASE(pon_nl_omci_register_test),
+ 	KUNIT_CASE(pon_nl_omci_tx_not_owner_test),
+--- a/net/pon/tests/state.c
++++ b/net/pon/tests/state.c
+@@ -382,6 +382,27 @@ static void pon_alarm_set_test(struct kunit *test)
+ 	mutex_unlock(&pdev->lock);
+ }
+ 
++static void pon_alarm_independent_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_dev *pdev = ctx->pdev;
++	u32 alarm;
++
++	mutex_lock(&pdev->lock);
++	for (alarm = 0; alarm < PON_ALARM_COUNT; alarm++) {
++		pon_dev_alarm_set(pdev, alarm, true);
++		KUNIT_EXPECT_EQ(test, READ_ONCE(pdev->alarms),
++				GENMASK(alarm, 0));
++	}
++
++	pon_dev_alarm_set(pdev, PON_ALARM_SUF, false);
++	KUNIT_EXPECT_EQ(test, READ_ONCE(pdev->alarms),
++			BIT(PON_ALARM_LODS) | BIT(PON_ALARM_PEE) |
++			BIT(PON_ALARM_LCDG));
++	mutex_unlock(&pdev->lock);
++	t_flush(test, pdev);
++}
++
+ static void pon_alarm_range_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -1110,6 +1131,7 @@ static struct kunit_case pon_state_test_cases[] = {
+ 	KUNIT_CASE(pon_work_unregistered_test),
+ 	KUNIT_CASE(pon_work_going_away_test),
+ 	KUNIT_CASE(pon_alarm_set_test),
++	KUNIT_CASE(pon_alarm_independent_test),
+ 	KUNIT_CASE(pon_alarm_range_test),
+ 	KUNIT_CASE(pon_alarm_irq_test),
+ 	KUNIT_CASE(pon_lods_count_test),

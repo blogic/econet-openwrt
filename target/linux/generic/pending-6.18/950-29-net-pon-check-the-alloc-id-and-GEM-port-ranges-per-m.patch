@@ -1,0 +1,694 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 16:08:07 +0100
+Subject: [PATCH] net: pon: check the alloc-id and GEM port ranges per mode
+
+The core held every device to the identifier ranges of ITU-T G.9807.1.
+A device in the GPON mode follows ITU-T G.984.3, where the Alloc-ID and
+the GEM Port-ID are twelve bits.
+
+tcont-set now asks the mode. A GPON device takes the default Alloc-IDs
+0 to 253 and the assignable ones 256 to 4095 of G.984.3 Table 5-2. It
+refuses 254 (the serial number request), 255 (the unassigned Alloc-ID)
+and every value above 4095. Every other mode keeps the rule it had.
+
+gem-new and gem-map-new ask the mode too. A GPON device takes the GEM
+port IDs 1 to 4095. G.984.3 clause 5.5.5 reserves none, but 0 stays out
+because an 802.1p mapper holds 0 for a P-bit without a rule. Every other
+mode keeps 1021 to 65534, except a device in the xg-pon mode. ITU-T
+G.9807.1 Table C.6.6 lists 1021 to 65534 as the assignable XGEM
+Port-IDs and says: "The values 1 021 and 1 022 shall not be assigned
+to XG-PON ONUs". So the range of the xg-pon mode starts at 1023. No
+driver lists that mode. gem-map-new needs a check of its own because
+a rule may name a GEM port that does not exist yet.
+
+The netlink policy of the three GEM port ID attributes and of the "gem"
+link kind was too narrow for a GPON device. It now holds the union of
+the two ranges, 1 to 65534. The handlers refuse the rest with -ERANGE
+and an extack message. No attribute is renamed or renumbered. The KUnit
+case for the policy of the link kind follows the new lower bound.
+
+The G.984.3 values start a header of their own,
+include/net/pon/gpon_ploam.h, because the two Recommendations give the
+same names other values.
+
+dev-set answers -EBUSY to another mode while the device has a T-CONT, a
+GEM port or a mapper rule, because the new mode can refuse their
+identifiers. GEM port 200 of a GPON device, for example, is below 1021.
+A request with the mode that the device holds is accepted, because a
+daemon that starts again sends it with the serial number.
+
+tcont-set answers -EEXIST for an alloc-id that another T-CONT holds in
+the GPON mode only. G.984.3 clause 5.5.4 has a G-PON ONU reject the
+second user traffic T-CONT that the OLT maps to an Alloc-ID. G.9807.1
+clause 5.10 only notes that the two often correspond one to one. ITU-T
+G.988 clause 9.2.2 leaves several T-CONTs on one Alloc-ID undefined.
+Neither asks the ONU for a refusal, so every other mode takes the
+alloc-id. The T-CONTs then share the transmit channel of the alloc-id.
+The KUnit case of pon_nl for the refusal becomes a case for the shared
+alloc-id: the second tcont-set succeeds and the alloc-id stays on the
+second T-CONT when the first one is deleted.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  32 ++++--
+ Documentation/networking/pon.rst     |  52 ++++++---
+ include/net/pon.h                    |   1 +
+ include/net/pon/gpon_ploam.h         |  59 ++++++++++
+ include/net/pon/ploam.h              |   4 +-
+ net/pon/pon-nl-gen.c                 |   6 +-
+ net/pon/pon_gem.c                    |   7 +-
+ net/pon/pon_nl.c                     | 164 +++++++++++++++++++++++----
+ net/pon/pon_tc.c                     |   5 +-
+ net/pon/tests/gem.c                  |   6 +-
+ net/pon/tests/nl.c                   |  17 ++-
+ 11 files changed, 289 insertions(+), 64 deletions(-)
+ create mode 100644 include/net/pon/gpon_ploam.h
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -303,7 +303,9 @@ attribute-sets:
+         name: alloc-id
+         doc: |
+           Alloc-ID bound to the T-CONT, as assigned by the OLT. ITU-T
+-          G.9807.1 clause C.6.1.5.7 bounds it at 16383.
++          G.9807.1 clause C.6.1.5.7 bounds it at 16383. A device in the gpon
++          mode takes 0 to 253 and 256 to 4095 (ITU-T G.984.3 Table 5-2). The
++          kernel refuses a value that the mode never assigns to an ONU.
+         type: u32
+         checks:
+           max: 16383
+@@ -322,10 +324,14 @@ attribute-sets:
+           GEM port ID, as the OLT assigns it over the OMCI. ITU-T G.9807.1
+           Table C.6.6 reserves 0 to 1020 for the default Port-ID (equal
+           to the ONU-ID, OMCC only) and 65535 for the idle Port-ID, so an
+-          assigned GEM port is 1021 to 65534.
++          assigned GEM port is 1021 to 65534. The table keeps 1021 and 1022
++          from an XG-PON ONU, so a device in the xg-pon mode takes 1023 to
++          65534. A device in the gpon mode takes 1 to 4095, the twelve bit
++          Port-ID of ITU-T G.984.3 clause 5.5.5 without 0. The kernel
++          refuses a value outside the range of the mode.
+         type: u32
+         checks:
+-          min: 1021
++          min: 1
+           max: 65534
+       -
+         name: dir
+@@ -382,10 +388,12 @@ attribute-sets:
+           min: 1
+       -
+         name: gem-id
+-        doc: GEM port the matching frames map to, 1021 to 65534 as for gem ID.
++        doc: |
++          GEM port the matching frames map to, in the range of the mode as
++          for gem ID.
+         type: u32
+         checks:
+-          min: 1021
++          min: 1
+           max: 65534
+       -
+         name: pbit
+@@ -415,10 +423,12 @@ attribute-sets:
+           min: 1
+       -
+         name: gem-id
+-        doc: GEM port the counters belong to, 1021 to 65534 as for gem ID.
++        doc: |
++          GEM port the counters belong to, in the range of the mode as for
++          gem ID.
+         type: u32
+         checks:
+-          min: 1021
++          min: 1
+           max: 65534
+       -
+         name: rx-frames
+@@ -821,7 +831,9 @@ operations:
+         Set the identity or the disabled state of a PON device, start or stop
+         its upstream link, or any combination. While the link is enabled, a
+         mode or a serial number other than the one the device holds is
+-        refused with EBUSY.
++        refused with EBUSY. Another mode is also refused with EBUSY while the
++        device has a T-CONT, a GEM port or a mapper rule, because the ranges
++        of their identifiers depend on the mode.
+         The settings are applied before the link moves.
+       attribute-set: dev
+       flags: [admin-perm]
+@@ -893,7 +905,9 @@ operations:
+       doc: |
+         Bind an alloc-id to a T-CONT, or rebind it. A rebind moves the GEM
+         ports of the T-CONT too. If the driver refuses one, the old alloc-id
+-        stays on the T-CONT and on its GEM ports and the request fails.
++        stays on the T-CONT and on its GEM ports and the request fails. A
++        device in the gpon mode refuses an alloc-id that another T-CONT
++        holds with EEXIST (ITU-T G.984.3 clause 5.5.4).
+       attribute-set: tcont
+       flags: [admin-perm]
+       do:
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -13,14 +13,22 @@ many ONUs over a shared fiber. Downstream is a broadcast the ONU filters.
+ Upstream is time division multiple access and an ONU may only transmit inside
+ the windows the OLT grants it.
+ 
+-The subsystem implements ITU-T G.9807.1 (XGS-PON): the PLOAM codec, the
+-identifier ranges and the alarm set are those of G.9807.1. The uapi also
+-reserves the modes of G.984 (GPON) and G.987 (XG-PON) for later drivers, as
+-well as the activation state o3 of G.984.3. The core implements none of those
+-systems. A device lists the modes it supports in its capabilities. The core
++The subsystem implements ITU-T G.9807.1 (XGS-PON): the PLOAM codec and the
++alarm set are those of G.9807.1. The uapi also names the modes of G.984
++(GPON) and G.987 (XG-PON), as well as the activation state o3 of G.984.3. For
++a device in the GPON mode the core applies the identifier ranges of G.984.3.
++A device in the XG-PON mode gets those of G.9807.1, without the GEM port IDs
++1021 and 1022, which Table C.6.6 keeps from an XG-PON ONU. A device lists the
++modes it supports in its capabilities. The core
+ refuses any other mode. The subsystem does not cover EPON, which is IEEE
+ 802.3ah and a different access method.
+ 
++The ranges of the alloc-ids and the GEM port IDs depend on the mode. So the
++core answers ``-EBUSY`` to a ``dev-set`` that changes the mode while the device
++has a T-CONT, a GEM port or a mapper rule. Userspace deletes them first. The
++broadcast keys are not objects of the core. The driver drops them when
++``set_identity`` changes the mode.
++
+ The terms are those of the ITU-T Recommendations. PLOAM is the physical layer
+ operations, administration and maintenance channel, over which the OLT
+ activates the ONU. GEM is the encapsulation method of the frames, whose port
+@@ -47,7 +55,12 @@ GEM port
+   ride one T-CONT. A GEM port ID is a label in the frame header, not a
+   scheduling entity. G.9807.1 Table C.6.6 reserves 0 to 1020 for the default
+   GEM port (equal to the ONU-ID, OMCI only) and 65535 for the idle GEM port,
+-  so the uapi takes only 1021 to 65534.
++  so the uapi takes only 1021 to 65534. The GEM port ID of G.984.3 clause
++  5.5.5 is twelve bits and none is reserved, so a device in the GPON mode
++  takes 1 to 4095. An 802.1p mapper holds 0 for a P-bit without a rule, which
++  is why 0 is left out. The alloc-id follows the mode in the same way: a GPON
++  device takes the default alloc-ids 0 to 253 and the assignable ones 256 to
++  4095 of G.984.3 Table 5-2, every other mode those of G.9807.1 Table C.6.5.
+ 
+ Two more objects support them:
+ 
+@@ -362,12 +375,13 @@ of another T-CONT sits there by then. The work item takes the schedulers off
+ the released channels before it offloads the pending ones, so the next owner of
+ a channel never loses its own scheduler to the one before.
+ 
+-A channel has one scheduler. Where two T-CONTs hold the same alloc-id, the first
+-``ets`` qdisc takes the channel. The qdisc of the other T-CONT is not offloaded
+-and ``tc`` shows it so. The core does not keep its parameters: replace that
+-qdisc once the first qdisc is deleted or its T-CONT leaves the alloc-id. A
+-scheduler that was offloaded before its T-CONT came to a shared alloc-id
+-waits. The core offloads it when the channel is free.
++A channel has one scheduler. Where two T-CONTs hold the same alloc-id, which a
++device outside the ``gpon`` mode accepts, the first ``ets`` qdisc takes the
++channel. The qdisc of the other T-CONT is not offloaded and ``tc`` shows it
++so. The core does not keep its parameters: replace that qdisc once the first
++qdisc is deleted or its T-CONT leaves the alloc-id. A scheduler that was
++offloaded before its T-CONT came to a shared alloc-id waits. The core
++offloads it when the channel is free.
+ 
+ Only a direct child of the ``mq`` at the root is offloaded. An ``ets`` qdisc
+ below another qdisc stays in software. The qdisc layer destroys a qdisc after
+@@ -502,10 +516,13 @@ A GEM port reaches an alloc-id only through its T-CONT. ``tcont-set`` that
+ changes the alloc-id moves the GEM ports of the T-CONT too. If the driver
+ refuses one, the core restores the old alloc-id on the T-CONT and on its GEM
+ ports and returns the error. ``tcont-del`` answers ``-EBUSY`` while a GEM port
+-names the T-CONT, so userspace deletes the GEM ports first. ``tcont-set``
+-answers ``-EEXIST`` for an alloc-id that another T-CONT holds: G.988 clause
+-9.2.2 relates alloc-ids and T-CONTs one to one, so userspace that moves an
+-alloc-id releases it first.
++names the T-CONT, so userspace deletes the GEM ports first. On a device in
++the ``gpon`` mode ``tcont-set`` answers ``-EEXIST`` for an alloc-id that
++another T-CONT holds: G.984.3 clause 5.5.4 has the ONU reject the second
++T-CONT on an Alloc-ID, so userspace that moves an alloc-id releases it first.
++G.9807.1 clause 5.10 and G.988 clause 9.2.2 ask for no such refusal, so a
++device in another mode takes the alloc-id. The T-CONTs then share the transmit
++channel of the alloc-id.
+ 
+ ``dev-set`` refuses to start the link until userspace gave the device a serial
+ number. The driver carries no serial of its own, so an ONU that has not been
+@@ -570,6 +587,9 @@ The kernel-internal interfaces, pulled from the source.
+ .. kernel-doc:: include/net/pon/ploam_msg.h
+    :doc: The PLOAM message codec
+ 
++.. kernel-doc:: include/net/pon/gpon_ploam.h
++   :doc: The G-PON PLOAM vocabulary
++
+ .. kernel-doc:: include/net/pon/types.h
+    :internal:
+ 
+--- a/include/net/pon.h
++++ b/include/net/pon.h
+@@ -6,6 +6,7 @@
+ 
+ #include <uapi/linux/pon.h>
+ #include <net/pon/ploam.h>
++#include <net/pon/gpon_ploam.h>
+ #include <net/pon/types.h>
+ #include <net/pon/functions.h>
+ #include <net/pon/phy.h>
+--- /dev/null
++++ b/include/net/pon/gpon_ploam.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#ifndef __NET_PON_GPON_PLOAM_H
++#define __NET_PON_GPON_PLOAM_H
++
++#include <linux/types.h>
++
++/**
++ * DOC: The G-PON PLOAM vocabulary
++ *
++ * What ITU-T G.984.3 defines for a device in the GPON mode. The values of
++ * ITU-T G.9807.1 are in <net/pon/ploam.h>. The two Recommendations give the
++ * same message names and identifiers other layouts and other meanings, so the
++ * two headers share no enumeration and no constant.
++ *
++ * It holds the Alloc-ID values of Table 5-2 and the GEM Port-ID range of
++ * clause 5.5.5.
++ *
++ * This header is kernel internal, as <net/pon/ploam.h> is.
++ */
++
++/**
++ * enum pon_gpon_alloc_id - the Alloc-ID values of a G-PON
++ * @PON_GPON_ALLOC_ID_DEFAULT_MAX: the last default Alloc-ID. The default
++ *	Alloc-ID of an ONU equals its ONU-ID and is assigned with it
++ * @PON_GPON_ALLOC_ID_SN_REQUEST: the broadcast Alloc-ID of a serial number
++ *	request, which is never assigned to an ONU
++ * @PON_GPON_ALLOC_ID_UNASSIGNED: the Alloc-ID of an allocation that no ONU
++ *	may use
++ * @PON_GPON_ALLOC_ID_ASSIGNABLE_MIN: the first Alloc-ID an Assign_Alloc-ID
++ *	message can assign
++ * @PON_GPON_ALLOC_ID_MAX: the last Alloc-ID. The Alloc-ID is twelve bits
++ *
++ * ITU-T G.984.3 Table 5-2.
++ */
++enum pon_gpon_alloc_id {
++	PON_GPON_ALLOC_ID_DEFAULT_MAX		= 253,
++	PON_GPON_ALLOC_ID_SN_REQUEST		= 254,
++	PON_GPON_ALLOC_ID_UNASSIGNED		= 255,
++	PON_GPON_ALLOC_ID_ASSIGNABLE_MIN	= 256,
++	PON_GPON_ALLOC_ID_MAX			= 4095,
++};
++
++/**
++ * enum pon_gpon_gem_port_id - the GEM Port-ID range of a G-PON
++ * @PON_GPON_GEM_PORT_ID_MIN: the first GEM Port-ID the core takes
++ * @PON_GPON_GEM_PORT_ID_MAX: the last GEM Port-ID. The Port-ID is twelve bits
++ *
++ * ITU-T G.984.3 clause 5.5.5 reserves no GEM Port-ID. The core leaves out 0,
++ * the Port-ID of the idle GEM frame of clause 8.3.2, because an 802.1p mapper
++ * holds 0 for a P-bit that has no rule.
++ */
++enum pon_gpon_gem_port_id {
++	PON_GPON_GEM_PORT_ID_MIN	= 1,
++	PON_GPON_GEM_PORT_ID_MAX	= 4095,
++};
++
++#endif /* __NET_PON_GPON_PLOAM_H */
+--- a/include/net/pon/ploam.h
++++ b/include/net/pon/ploam.h
+@@ -137,9 +137,11 @@ enum pon_ploam_disable_mode {
+ /* XGEM Port-ID values, G.9807.1 Table C.6.6. 0 to 1020 is the default
+  * Port-ID, which equals the ONU-ID and carries only the OMCC. The OLT
+  * assigns every other GEM port of the ONU over the OMCC from 1021 to 65534
+- * and 65535 is the idle Port-ID.
++ * and 65535 is the idle Port-ID. The table keeps 1021 and 1022 from an
++ * XG-PON ONU, so its range starts at 1023.
+  */
+ #define PON_GEM_PORT_ID_ASSIGNABLE_MIN	1021
++#define PON_GEM_PORT_ID_XG_PON_MIN	1023
+ #define PON_GEM_PORT_ID_ASSIGNABLE_MAX	65534
+ 
+ /* The Reboot_ONU fields, G.9807.1 Table C.11.23A. */
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -17,7 +17,7 @@ static const struct netlink_range_validation pon_a_tcont_index_range = {
+ };
+ 
+ static const struct netlink_range_validation pon_a_gem_id_range = {
+-	.min	= 1021ULL,
++	.min	= 1ULL,
+ 	.max	= 65534ULL,
+ };
+ 
+@@ -26,7 +26,7 @@ static const struct netlink_range_validation pon_a_gem_tcont_index_range = {
+ };
+ 
+ static const struct netlink_range_validation pon_a_gem_map_gem_id_range = {
+-	.min	= 1021ULL,
++	.min	= 1ULL,
+ 	.max	= 65534ULL,
+ };
+ 
+@@ -36,7 +36,7 @@ static const struct netlink_range_validation pon_a_gem_map_ifindex_range = {
+ };
+ 
+ static const struct netlink_range_validation pon_a_gem_stats_gem_id_range = {
+-	.min	= 1021ULL,
++	.min	= 1ULL,
+ 	.max	= 65534ULL,
+ };
+ 
+--- a/net/pon/pon_gem.c
++++ b/net/pon/pon_gem.c
+@@ -17,7 +17,7 @@ struct pon_gem_priv {
+ };
+ 
+ static const struct netlink_range_validation pon_gem_id_range = {
+-	.min = PON_GEM_PORT_ID_ASSIGNABLE_MIN,
++	.min = PON_GPON_GEM_PORT_ID_MIN,
+ 	.max = PON_GEM_PORT_ID_ASSIGNABLE_MAX,
+ };
+ 
+@@ -166,8 +166,9 @@ static struct pon_gem *pon_gem_link_target(struct pon_dev *pdev,
+  * @extack:	netlink extended ack for the reason of a refusal
+  *
+  * The pon_link_check_t of the "gem" rtnl_link_ops. Keeps the GEM port id the
+- * request named, which the policy limits to the assignable XGEM Port-IDs of
+- * ITU-T G.9807.1 Table C.6.6.
++ * request named. The policy limits it to the GEM Port-IDs of every mode, 1
++ * to 65534. The mode of the device needs no check here, because gem-new made
++ * it for the GEM object that the interface is created for.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, or what pon_gem_link_target() refused with.
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -517,6 +517,20 @@ static bool pon_nl_serial_same(const struct pon_dev *pdev,
+ 	       !memcmp(pdev->identity.serial, id->serial, PON_SERIAL_LEN);
+ }
+ 
++/**
++ * pon_dev_has_objects() - whether a PON device holds configured objects
++ * @pdev: the PON device
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true when @pdev has a T-CONT, a GEM port or a gem-map rule, false
++ * otherwise.
++ */
++static bool pon_dev_has_objects(const struct pon_dev *pdev)
++{
++	return !list_empty(&pdev->tconts) || !list_empty(&pdev->gems) ||
++	       !list_empty(&pdev->gem_maps);
++}
++
+ /**
+  * pon_nl_dev_set() - apply a PON_CMD_DEV_SET request
+  * @info: the request info, user_ptr[0] holds the device
+@@ -567,6 +581,12 @@ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ 					    "the mode cannot change while the link is enabled");
+ 			return -EBUSY;
+ 		}
++		if (id->mode != pdev->mode && pon_dev_has_objects(pdev)) {
++			NL_SET_ERR_MSG_ATTR(info->extack,
++					    info->attrs[PON_A_DEV_MODE],
++					    "the mode cannot change while the device has T-CONTs, GEM ports or mapper rules");
++			return -EBUSY;
++		}
+ 	}
+ 	if (info->attrs[PON_A_DEV_SERIAL]) {
+ 		nla_memcpy(id->serial, info->attrs[PON_A_DEV_SERIAL],
+@@ -947,8 +967,9 @@ EXPORT_SYMBOL_IF_KUNIT(pon_tcont_in_use);
+  * @index: the T-CONT that asks for @alloc_id
+  * @alloc_id: the alloc-id
+  *
+- * ITU-T G.988 clause 9.2.2 relates alloc-ids and T-CONTs one to one and
+- * leaves several T-CONTs on one alloc-id undefined.
++ * ITU-T G.984.3 clause 5.5.4 has a G-PON ONU reject the second T-CONT that
++ * the OLT maps to an Alloc-ID, so pon_nl_tcont_set_doit() asks in the GPON
++ * mode.
+  *
+  * Return: true while a T-CONT other than @index holds @alloc_id.
+  */
+@@ -1022,15 +1043,69 @@ err_restore:
+ }
+ EXPORT_SYMBOL_IF_KUNIT(pon_tcont_gems_rebind);
+ 
++/**
++ * pon_nl_alloc_id_check() - check an alloc-id against the mode of the device
++ * @pdev: the PON device
++ * @attr: the alloc-id attribute of the request
++ * @extack: netlink extended ack for the reason of a refusal
++ *
++ * A GPON device takes the default and the assignable Alloc-IDs of ITU-T
++ * G.984.3 Table 5-2, which are twelve bits. Every other mode takes the
++ * Alloc-IDs of ITU-T G.9807.1 Table C.6.5, which the policy bounds. No mode
++ * takes an Alloc-ID that is never assigned to an ONU: a serial number grant
++ * of G.9807.1, the serial number request of G.984.3 or its unassigned
++ * Alloc-ID.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -ERANGE for an alloc-id beyond the twelve bits of a GPON device,
++ * or -EINVAL for an alloc-id that is never assigned to an ONU.
++ */
++static int pon_nl_alloc_id_check(const struct pon_dev *pdev,
++				 const struct nlattr *attr,
++				 struct netlink_ext_ack *extack)
++{
++	u32 alloc_id = nla_get_u32(attr);
++
++	if (pdev->mode != PON_MODE_GPON) {
++		if (alloc_id < PON_PLOAM_ALLOC_ID_SN_GRANT_MIN ||
++		    alloc_id > PON_PLOAM_ALLOC_ID_SN_GRANT_2G5)
++			return 0;
++		NL_SET_ERR_MSG_ATTR(extack, attr,
++				    "the alloc-id is a serial number grant");
++		return -EINVAL;
++	}
++
++	if (alloc_id > PON_GPON_ALLOC_ID_MAX) {
++		NL_SET_ERR_MSG_ATTR(extack, attr,
++				    "the alloc-id is out of range for a GPON device");
++		return -ERANGE;
++	}
++	if (alloc_id == PON_GPON_ALLOC_ID_SN_REQUEST) {
++		NL_SET_ERR_MSG_ATTR(extack, attr,
++				    "the alloc-id is the serial number request");
++		return -EINVAL;
++	}
++	if (alloc_id == PON_GPON_ALLOC_ID_UNASSIGNED) {
++		NL_SET_ERR_MSG_ATTR(extack, attr,
++				    "the alloc-id is the unassigned alloc-id");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ /**
+  * pon_nl_tcont_set_doit() - handle PON_CMD_TCONT_SET
+  * @skb: the request
+  * @info: the request info, user_ptr[0] holds the device
+  *
+  * Creates the T-CONT, or binds an existing one to another alloc-id and
+- * moves its GEM ports with it. The alloc-id must lie in the ranges of
+- * ITU-T G.9807.1 Table C.6.5 and must not be a serial number grant. Alloc-ids
+- * and T-CONTs relate one to one, as ITU-T G.988 clause 9.2.2 defines.
++ * moves its GEM ports with it. The alloc-id must be one that the mode of the
++ * device assigns to an ONU, which pon_nl_alloc_id_check() tests. A GPON
++ * device refuses an alloc-id that another T-CONT holds with -EEXIST, as ITU-T
++ * G.984.3 clause 5.5.4 has the ONU reject it. ITU-T G.9807.1 clause 5.10
++ * and ITU-T G.988 clause 9.2.2 ask for no refusal, so every other mode takes
++ * it. The T-CONTs then share the channel of the alloc-id.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+  * Return: 0, or a negative errno.
+@@ -1057,14 +1132,12 @@ int pon_nl_tcont_set_doit(struct sk_buff *skb, struct genl_info *info)
+ 				    "T-CONT index out of range");
+ 		return -ERANGE;
+ 	}
+-	if (cfg.alloc_id >= PON_PLOAM_ALLOC_ID_SN_GRANT_MIN &&
+-	    cfg.alloc_id <= PON_PLOAM_ALLOC_ID_SN_GRANT_2G5) {
+-		NL_SET_ERR_MSG_ATTR(info->extack,
+-				    info->attrs[PON_A_TCONT_ALLOC_ID],
+-				    "the alloc-id is a serial number grant");
+-		return -EINVAL;
+-	}
+-	if (pon_tcont_alloc_taken(pdev, cfg.index, cfg.alloc_id)) {
++	err = pon_nl_alloc_id_check(pdev, info->attrs[PON_A_TCONT_ALLOC_ID],
++				    info->extack);
++	if (err)
++		return err;
++	if (pdev->mode == PON_MODE_GPON &&
++	    pon_tcont_alloc_taken(pdev, cfg.index, cfg.alloc_id)) {
+ 		NL_SET_ERR_MSG_ATTR(info->extack,
+ 				    info->attrs[PON_A_TCONT_ALLOC_ID],
+ 				    "another T-CONT holds the alloc-id");
+@@ -1318,15 +1391,54 @@ static bool pon_gem_cfg_same(const struct pon_gem_cfg *existing,
+ 	       existing->no_offload == requested->no_offload;
+ }
+ 
++/**
++ * pon_nl_gem_id_check() - check a GEM port ID against the mode of the device
++ * @pdev: the PON device
++ * @attr: the GEM port ID attribute of the request
++ * @extack: netlink extended ack for the reason of a refusal
++ *
++ * A GPON device takes the twelve bit GEM Port-IDs of ITU-T G.984.3 clause
++ * 5.5.5 from PON_GPON_GEM_PORT_ID_MIN up. Every other mode takes the
++ * assignable XGEM Port-IDs of ITU-T G.9807.1 Table C.6.6, which keeps 1021
++ * and 1022 from an XG-PON ONU. The policy holds the attribute to the union
++ * of the ranges.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -ERANGE for a GEM port ID outside the range of the mode.
++ */
++static int pon_nl_gem_id_check(const struct pon_dev *pdev,
++			       const struct nlattr *attr,
++			       struct netlink_ext_ack *extack)
++{
++	u32 min = PON_GEM_PORT_ID_ASSIGNABLE_MIN;
++	u32 max = PON_GEM_PORT_ID_ASSIGNABLE_MAX;
++	u32 gem_id = nla_get_u32(attr);
++
++	if (pdev->mode == PON_MODE_GPON) {
++		min = PON_GPON_GEM_PORT_ID_MIN;
++		max = PON_GPON_GEM_PORT_ID_MAX;
++	} else if (pdev->mode == PON_MODE_XG_PON) {
++		min = PON_GEM_PORT_ID_XG_PON_MIN;
++	}
++
++	if (gem_id >= min && gem_id <= max)
++		return 0;
++
++	NL_SET_ERR_MSG_ATTR(extack, attr,
++			    "the GEM port ID is out of range for the mode");
++
++	return -ERANGE;
++}
++
+ /**
+  * pon_nl_gem_new_doit() - handle PON_CMD_GEM_NEW
+  * @skb: the request
+  * @info: the request info, user_ptr[0] holds the device
+  *
+  * Creates the GEM port of the GEM port network CTP of ITU-T G.988 clause
+- * 9.2.3. The policy holds the GEM port ID to the assignable range of ITU-T
+- * G.9807.1 Table C.6.6. The broadcast key ring of clause 9.2.3 is refused
+- * when the driver takes no broadcast key (the bcast_key_set op).
++ * 9.2.3. The GEM port ID must lie in the range of the mode of the device,
++ * which pon_nl_gem_id_check() tests. The broadcast key ring of clause 9.2.3
++ * is refused when the driver takes no broadcast key (the bcast_key_set op).
+  * A GEM port with an upstream half names its T-CONT and takes the alloc-id of
+  * it. A downstream GEM port names none. A request for a GEM port that exists
+  * with the same attributes succeeds and changes nothing.
+@@ -1345,6 +1457,11 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 	    GENL_REQ_ATTR_CHECK(info, PON_A_GEM_DIR))
+ 		return -EINVAL;
+ 
++	err = pon_nl_gem_id_check(pdev, info->attrs[PON_A_GEM_ID],
++				  info->extack);
++	if (err)
++		return err;
++
+ 	cfg.id = nla_get_u32(info->attrs[PON_A_GEM_ID]);
+ 	cfg.dir = nla_get_u32(info->attrs[PON_A_GEM_DIR]);
+ 	if (cfg.dir == PON_GEM_DIR_DOWNSTREAM) {
+@@ -1639,12 +1756,14 @@ pon_nl_gem_map_table(struct pon_dev *pdev, struct genl_info *info,
+  * Maps one P-bit of a mapper onto a GEM port. The transmit path of the
+  * mapper reads the rule at once. A rule that exists with the same GEM port
+  * is success and sends no notification. A rule may name a GEM port that
+- * does not exist yet: the frames of its P-bit are dropped until it does.
++ * does not exist yet: the frames of its P-bit are dropped until it does. So
++ * the GEM port ID is checked against the range of the mode here, as
++ * pon_nl_gem_id_check() does for gem-new.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+- * Return: 0, -ENODEV when the mapper does not exist, -EEXIST when the P-bit
+- * maps to another GEM port, -EBUSY when another mapper holds a rule for the
+- * GEM port, or -ENOMEM.
++ * Return: 0, -ERANGE for a GEM port ID outside the range of the mode, -ENODEV
++ * when the mapper does not exist, -EEXIST when the P-bit maps to another GEM
++ * port, -EBUSY when another mapper holds a rule for the GEM port, or -ENOMEM.
+  */
+ int pon_nl_gem_map_new_doit(struct sk_buff *skb, struct genl_info *info)
+ {
+@@ -1658,6 +1777,11 @@ int pon_nl_gem_map_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 	    GENL_REQ_ATTR_CHECK(info, PON_A_GEM_MAP_PBIT))
+ 		return -EINVAL;
+ 
++	err = pon_nl_gem_id_check(pdev, info->attrs[PON_A_GEM_MAP_GEM_ID],
++				  info->extack);
++	if (err)
++		return err;
++
+ 	pon_nl_gem_map_parse(info, &cfg);
+ 
+ 	table = pon_nl_gem_map_table(pdev, info, &cfg);
+--- a/net/pon/pon_tc.c
++++ b/net/pon/pon_tc.c
+@@ -39,8 +39,9 @@ static bool pon_tc_channel_named(struct pon_dev *pdev, unsigned int channel)
+  * @channel:	the conduit transmit channel
+  *
+  * A channel has one scheduler. T-CONTs share a channel while they hold the
+- * same alloc-id. A scheduler that waits to move to another channel does not
+- * count: it leaves @channel in the same pon_tc_rebind().
++ * same alloc-id, which every mode but GPON takes. A scheduler that waits to
++ * move to another channel does not count: it leaves @channel in the same
++ * pon_tc_rebind().
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: true when the scheduler of a T-CONT other than @tcont sits on
+--- a/net/pon/tests/gem.c
++++ b/net/pon/tests/gem.c
+@@ -349,12 +349,10 @@ static int t_gem_id_validate(struct kunit *test, u32 gem_id)
+ static void pon_gem_id_range_test(struct kunit *test)
+ {
+ 	KUNIT_EXPECT_EQ(test,
+-			t_gem_id_validate(test,
+-					  PON_GEM_PORT_ID_ASSIGNABLE_MIN - 1),
++			t_gem_id_validate(test, PON_GPON_GEM_PORT_ID_MIN - 1),
+ 			-ERANGE);
+ 	KUNIT_EXPECT_EQ(test,
+-			t_gem_id_validate(test, PON_GEM_PORT_ID_ASSIGNABLE_MIN),
+-			0);
++			t_gem_id_validate(test, PON_GPON_GEM_PORT_ID_MIN), 0);
+ 	KUNIT_EXPECT_EQ(test,
+ 			t_gem_id_validate(test, PON_GEM_PORT_ID_ASSIGNABLE_MAX),
+ 			0);
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -1056,18 +1056,23 @@ static void pon_nl_tcont_set_sn_grant_test(struct kunit *test)
+ 			0);
+ }
+ 
+-static void pon_nl_tcont_set_alloc_taken_test(struct kunit *test)
++static void pon_nl_tcont_set_alloc_shared_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+-	u32 alloc_id;
++	u32 alloc_id = 0;
+ 
+ 	KUNIT_ASSERT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
+ 			0);
+ 	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_OTHER_TCONT_INDEX,
+-					  T_TCONT_ALLOC_ID), -EEXIST);
+-	KUNIT_EXPECT_EQ(test, ctx->tcont_sets, 1);
++					  T_TCONT_ALLOC_ID), 0);
++	KUNIT_EXPECT_EQ(test, ctx->tcont_sets, 2);
+ 	KUNIT_EXPECT_EQ(test, t_tcont_get(ctx, T_OTHER_TCONT_INDEX, &alloc_id),
+-			-ENOENT);
++			0);
++	KUNIT_EXPECT_EQ(test, alloc_id, T_TCONT_ALLOC_ID);
++
++	KUNIT_EXPECT_EQ(test, t_tcont_del(ctx, T_TCONT_INDEX), 0);
++	KUNIT_EXPECT_EQ(test, t_tcont_get(ctx, T_OTHER_TCONT_INDEX, &alloc_id),
++			0);
+ }
+ 
+ static void pon_nl_tcont_set_fail_test(struct kunit *test)
+@@ -3718,7 +3723,7 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_tcont_set_index_range_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_alloc_range_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_sn_grant_test),
+-	KUNIT_CASE(pon_nl_tcont_set_alloc_taken_test),
++	KUNIT_CASE(pon_nl_tcont_set_alloc_shared_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_fail_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_same_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_new_flush_test),

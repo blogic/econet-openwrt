@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 17:10:50 +0100
+Subject: [PATCH] net: pon: test the hooks of a G-PON MAC driver
+
+Add the KUnit cases of what a G-PON MAC driver needs from the core.
+
+The fixture's conduit gains a channel_set callback. Two cases in
+pon_conduit cover pon_conduit_channel_set(): without a conduit, with
+the callback, with an error of the callback and with a conduit whose
+driver has no callback.
+
+Three cases in pon_pcs cover the PON PCS. The first reads
+pon_dev_fec_param() of a device in the GPON mode: without a PCS,
+without sync, with sync and the FEC off, with the FEC on and with a
+read that fails. The other two read pon_dev_pcs_bip_errors(): without
+a PCS, with a count near the wrap, with a read that fails and with a
+PCS that has no pcs_get_bip_errors op.
+
+A case in pon_state_gpon walks a stopped link: O5 to O2 to O1 and O6
+to O2 to O1 are legal and the walk from O5 leaves the LODS counters
+alone. O5 to O1 and O7 to O1 are refused.
+
+No case needs a new KUnit hook.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/tests/conduit.c  |  53 ++++++++++++++++
+ net/pon/tests/fixture.c  |  24 +++++++
+ net/pon/tests/pcs.c      | 131 +++++++++++++++++++++++++++++++++++++++
+ net/pon/tests/pon_test.h |   4 ++
+ net/pon/tests/state.c    |  30 +++++++++
+ 5 files changed, 242 insertions(+)
+
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -2273,6 +2273,48 @@ static void pon_flush_forward_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
+ }
+ 
++/**
++ * t_channel_set() - open or close a transmit channel of the conduit
++ * @ctx:	the test context
++ * @channel:	the channel
++ * @on:		whether the channel opens
++ *
++ * Context: Takes @ctx->pdev->lock.
++ * Return: what pon_conduit_channel_set() answered.
++ */
++static int t_channel_set(struct pon_test_ctx *ctx, unsigned int channel,
++			 bool on)
++{
++	int ret;
++
++	mutex_lock(&ctx->pdev->lock);
++	ret = pon_conduit_channel_set(ctx->pdev, channel, on);
++	mutex_unlock(&ctx->pdev->lock);
++
++	return ret;
++}
++
++static void pon_conduit_channel_set_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_channel_set(ctx, T_TCONT_CHANNEL, true), 0);
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_sets, 0);
++
++	KUNIT_EXPECT_EQ(test, t_channel_set(ctx, T_TCONT_CHANNEL, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_sets, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_set, T_TCONT_CHANNEL);
++	KUNIT_EXPECT_TRUE(test, ctx->conduit_channel_on);
++
++	ctx->conduit_channel_err = -ETIMEDOUT;
++	KUNIT_EXPECT_EQ(test, t_channel_set(ctx, T_TCONT_CHANNEL, false),
++			-ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_sets, 2);
++	KUNIT_EXPECT_FALSE(test, ctx->conduit_channel_on);
++}
++
+ static void pon_flush_mapper_dellink_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2367,6 +2409,15 @@ static int t_conduit_bare_register(struct kunit *test, bool up)
+ 	return pon_conduit_register(ctx->conduit, &t_conduit_ops);
+ }
+ 
++static void pon_conduit_channel_set_no_op_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_conduit_bare_register(test, false), 0);
++	KUNIT_EXPECT_EQ(test, t_channel_set(ctx, T_TCONT_CHANNEL, true), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_channel_sets, 0);
++}
++
+ /**
+  * t_parent_new() - register a second parent device for a test MAC
+  * @test:	the test
+@@ -3007,6 +3058,8 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_flow_block_conduit_test),
+ 	KUNIT_CASE(pon_flow_block_unregister_test),
+ 	KUNIT_CASE(pon_flush_forward_test),
++	KUNIT_CASE(pon_conduit_channel_set_test),
++	KUNIT_CASE(pon_conduit_channel_set_no_op_test),
+ 	KUNIT_CASE(pon_flush_mapper_dellink_test),
+ 	KUNIT_CASE(pon_flush_edge_test),
+ 	KUNIT_CASE(pon_flush_dealloc_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -718,11 +718,35 @@ static void pon_test_conduit_flow_flush(struct net_device *conduit, u16 gem)
+ 	ctx->conduit_flush_gem = gem;
+ }
+ 
++/**
++ * pon_test_conduit_channel_set() - the channel_set op of the test conduit
++ * @conduit:	the conduit
++ * @channel:	the transmit channel
++ * @on:		whether the channel opens or closes
++ *
++ * Counts the call and records @channel, @on and the flush count at the
++ * time of the call.
++ *
++ * Return: the error the test set, 0 by default.
++ */
++static int pon_test_conduit_channel_set(struct net_device *conduit,
++					unsigned int channel, bool on)
++{
++	struct pon_test_ctx *ctx = pon_test_conduit_ctx(conduit);
++
++	ctx->conduit_channel_sets++;
++	ctx->conduit_channel_set = channel;
++	ctx->conduit_channel_on = on;
++
++	return ctx->conduit_channel_err;
++}
++
+ static const struct pon_conduit_ops pon_test_conduit_ops = {
+ 	.xmit		= pon_test_conduit_xmit,
+ 	.setup_tc	= pon_test_conduit_setup_tc,
+ 	.flow_setup	= pon_test_conduit_flow_setup,
+ 	.flow_flush	= pon_test_conduit_flow_flush,
++	.channel_set	= pon_test_conduit_channel_set,
+ };
+ 
+ /**
+--- a/net/pon/tests/pcs.c
++++ b/net/pon/tests/pcs.c
+@@ -20,6 +20,7 @@
+ #define T_FEC_BASE		10
+ #define T_FEC_CORRECTED		17
+ #define T_FEC_DRIVER		1000
++#define T_BIP_ERRORS		0xfffffff0
+ 
+ struct t_pcs {
+ 	struct pon_pcs pcs;
+@@ -31,6 +32,8 @@ struct t_pcs {
+ 	unsigned int state_reads;
+ 	struct pon_fec_stats fec;
+ 	unsigned int fec_reads;
++	u32 bip_errors;
++	int bip_err;
+ };
+ 
+ /**
+@@ -90,6 +93,30 @@ static const struct pon_pcs_ops t_pcs_ops = {
+ 	.pcs_get_fec_stats	= t_pcs_get_fec_stats,
+ };
+ 
++/**
++ * t_pcs_get_bip_errors() - the pcs_get_bip_errors op of the test PCS
++ * @pcs:	the PON PCS
++ * @errors:	filled in with the BIP error count the test set
++ *
++ * Return: 0, or the error the test set.
++ */
++static int t_pcs_get_bip_errors(struct pon_pcs *pcs, u32 *errors)
++{
++	struct t_pcs *tpcs = t_pcs_from(pcs);
++
++	if (tpcs->bip_err)
++		return tpcs->bip_err;
++	*errors = tpcs->bip_errors;
++
++	return 0;
++}
++
++static const struct pon_pcs_ops t_pcs_ops_bip = {
++	.pcs_get_state		= t_pcs_get_state,
++	.pcs_get_fec_stats	= t_pcs_get_fec_stats,
++	.pcs_get_bip_errors	= t_pcs_get_bip_errors,
++};
++
+ static const struct pon_pcs_ops t_pcs_ops_no_state = {
+ 	.pcs_get_fec_stats	= t_pcs_get_fec_stats,
+ };
+@@ -540,6 +567,107 @@ static void pon_pcs_fec_attach_test(struct kunit *test)
+ 			T_FEC_CORRECTED - T_FEC_BASE);
+ }
+ 
++/**
++ * t_mode_set() - set the mode of the test device without netlink
++ * @ctx:	the test context
++ * @mode:	the mode
++ *
++ * Context: Takes @ctx->pdev->lock.
++ */
++static void t_mode_set(struct pon_test_ctx *ctx, enum pon_mode mode)
++{
++	mutex_lock(&ctx->pdev->lock);
++	ctx->pdev->mode = mode;
++	mutex_unlock(&ctx->pdev->lock);
++}
++
++static void pon_pcs_fec_param_gpon_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct t_pcs *tpcs = t_pcs_of(ctx);
++	enum pon_mode mode = ctx->pdev->mode;
++	struct ethtool_fecparam param = {};
++
++	t_mode_set(ctx, PON_MODE_GPON);
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param),
++			-EOPNOTSUPP);
++
++	t_pcs_attach(ctx);
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param), 0);
++	KUNIT_EXPECT_EQ(test, param.fec, ETHTOOL_FEC_AUTO);
++	KUNIT_EXPECT_EQ(test, param.active_fec, ETHTOOL_FEC_NONE);
++
++	tpcs->state.signal = true;
++	tpcs->state.sync = true;
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param), 0);
++	KUNIT_EXPECT_EQ(test, param.fec, ETHTOOL_FEC_AUTO);
++	KUNIT_EXPECT_EQ(test, param.active_fec, ETHTOOL_FEC_OFF);
++
++	tpcs->state.fec = true;
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param), 0);
++	KUNIT_EXPECT_EQ(test, param.active_fec, ETHTOOL_FEC_RS);
++
++	tpcs->state_err = -EIO;
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param), 0);
++	KUNIT_EXPECT_EQ(test, param.active_fec, ETHTOOL_FEC_NONE);
++	tpcs->state_err = 0;
++
++	tpcs->state.sync = false;
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param), 0);
++	KUNIT_EXPECT_EQ(test, param.active_fec, ETHTOOL_FEC_NONE);
++
++	t_mode_set(ctx, mode);
++	KUNIT_EXPECT_EQ(test, pon_dev_fec_param(ctx->pdev, &param), 0);
++	KUNIT_EXPECT_EQ(test, param.fec, ETHTOOL_FEC_RS);
++}
++
++/**
++ * t_bip_errors() - read the BIP error count of the attached PCS
++ * @ctx:	the test context
++ * @errors:	filled in on success
++ *
++ * Context: Takes @ctx->pdev->lock.
++ * Return: what pon_dev_pcs_bip_errors() answered.
++ */
++static int t_bip_errors(struct pon_test_ctx *ctx, u32 *errors)
++{
++	int ret;
++
++	mutex_lock(&ctx->pdev->lock);
++	ret = pon_dev_pcs_bip_errors(ctx->pdev, errors);
++	mutex_unlock(&ctx->pdev->lock);
++
++	return ret;
++}
++
++static void pon_pcs_bip_errors_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct t_pcs *tpcs = t_pcs_of(ctx);
++	u32 errors = 0;
++
++	KUNIT_EXPECT_EQ(test, t_bip_errors(ctx, &errors), -EOPNOTSUPP);
++
++	tpcs->pcs.ops = &t_pcs_ops_bip;
++	t_pcs_attach(ctx);
++
++	tpcs->bip_errors = T_BIP_ERRORS;
++	KUNIT_EXPECT_EQ(test, t_bip_errors(ctx, &errors), 0);
++	KUNIT_EXPECT_EQ(test, errors, T_BIP_ERRORS);
++
++	tpcs->bip_err = -EIO;
++	KUNIT_EXPECT_EQ(test, t_bip_errors(ctx, &errors), -EIO);
++}
++
++static void pon_pcs_bip_errors_no_op_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	u32 errors = 0;
++
++	t_pcs_attach(ctx);
++	KUNIT_EXPECT_EQ(test, t_bip_errors(ctx, &errors), -EOPNOTSUPP);
++}
++
+ static void pon_pcs_enable_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -721,6 +849,9 @@ static struct kunit_case pon_pcs_test_cases[] = {
+ 	KUNIT_CASE(pon_pcs_lods_test),
+ 	KUNIT_CASE(pon_pcs_fec_test),
+ 	KUNIT_CASE(pon_pcs_fec_attach_test),
++	KUNIT_CASE(pon_pcs_fec_param_gpon_test),
++	KUNIT_CASE(pon_pcs_bip_errors_test),
++	KUNIT_CASE(pon_pcs_bip_errors_no_op_test),
+ 	KUNIT_CASE(pon_pcs_enable_test),
+ 	KUNIT_CASE(pon_pcs_disabled_test),
+ 	KUNIT_CASE(pon_pcs_disabled_loss_test),
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -124,6 +124,10 @@ struct pon_test_ctx {
+ 	int conduit_flow_setup_err;
+ 	unsigned int conduit_flushes;
+ 	u16 conduit_flush_gem;
++	unsigned int conduit_channel_sets;
++	unsigned int conduit_channel_set;
++	bool conduit_channel_on;
++	int conduit_channel_err;
+ 	unsigned int conduit_addr_sets;
+ 	int conduit_addr_err;
+ 	unsigned int conduit_mtu_sets;
+--- a/net/pon/tests/state.c
++++ b/net/pon/tests/state.c
+@@ -582,6 +582,35 @@ static void pon_lods_gpon_count_test(struct kunit *test)
+ 	t_lods_expect(test, 2, 1, 1);
+ }
+ 
++static void pon_state_gpon_stop_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_gpon_activate(ctx);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O2),
++			0);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O1),
++			0);
++	t_lods_expect(test, 0, 0, 0);
++
++	t_gpon_activate(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O2),
++			0);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O1),
++			0);
++	t_lods_expect(test, 1, 0, 0);
++
++	t_gpon_activate(ctx);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O1),
++			-EINVAL);
++
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O7),
++			0);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O1),
++			-EINVAL);
++}
++
+ static void pon_lods_gpon_popup_broadcast_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -1138,6 +1167,7 @@ static struct kunit_case pon_state_gpon_test_cases[] = {
+ 	KUNIT_CASE(pon_state_gpon_activate_test),
+ 	KUNIT_CASE(pon_state_gpon_mode_change_test),
+ 	KUNIT_CASE(pon_lods_gpon_count_test),
++	KUNIT_CASE(pon_state_gpon_stop_test),
+ 	KUNIT_CASE(pon_lods_gpon_popup_broadcast_test),
+ 	KUNIT_CASE(pon_lods_gpon_deactivate_test),
+ 	KUNIT_CASE(pon_carrier_gpon_popup_broadcast_test),

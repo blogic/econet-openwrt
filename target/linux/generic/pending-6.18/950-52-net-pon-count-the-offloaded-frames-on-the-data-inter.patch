@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:58 +0100
+Subject: [PATCH] net: pon: count the offloaded frames on the data interface
+
+A flow that the forwarding engine behind the conduit carries passes no
+network device. The driver of the PON data interface counts frames in
+software, so its statistics miss every offloaded frame. An OMCI daemon
+serves the Ethernet PM of the VEIP and of the ANI side bridge ports from
+these statistics (ITU-T G.988 clauses 9.3.30, 9.3.31, 9.3.32 and 9.3.34)
+and reports too little to the OLT.
+
+Add the optional conduit callback stats_get. It reports the totals of
+the frames and the bytes that the engine carried for the data interface.
+The MAC driver adds them in its ndo_get_stats64 with
+pon_conduit_stats_add(). Userspace needs no change.
+
+The callback reports only what the engine carried, not every frame of
+the Ethernet port. The port also carries the OMCI and the frames of the
+GEM network devices, so its own counters do not say what belongs to the
+data interface.
+
+A conduit can refuse a frame of the engine at the input of its transmit
+rings. The callback reports these frames as tx_dropped and leaves them
+out of tx_packets. The bytes can hold them, because hardware that counts
+the refused frames does not have to count their bytes.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst | 10 ++++++
+ include/net/pon/functions.h      |  2 ++
+ include/net/pon/types.h          | 34 ++++++++++++++++++
+ net/pon/pon_conduit.c            | 26 ++++++++++++++
+ net/pon/tests/conduit.c          | 62 ++++++++++++++++++++++++++++++++
+ net/pon/tests/fixture.c          | 12 +++++++
+ net/pon/tests/pon_test.h         |  1 +
+ 7 files changed, 147 insertions(+)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -403,6 +403,16 @@ alloc-id that takes the channel. The call is not repeated for a conduit that
+ pairs or goes up later, so such a driver also opens a channel with the first
+ frame it is given for it.
+ 
++The frames of an offloaded flow pass the forwarding engine behind the conduit
++and reach no network device. The ``stats_get`` callback of the conduit's driver
++reports how many frames and bytes of the PON data interface the engine carried
++and how many frames the conduit refused after the engine.
++The MAC driver calls ``pon_conduit_stats_add()`` from the ``ndo_get_stats64``
++of the data interface, so its statistics cover the software and the hardware
++path. An OMCI daemon can then serve the Ethernet PM of G.988 from these
++statistics. The GEM and gem-mapper network devices count only the frames that
++the CPU carries.
++
+ Keeping the flows in software
+ =============================
+ 
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -87,6 +87,8 @@ int pon_conduit_mtu_set(struct pon_dev *pdev, const struct net_device *dev,
+ 			unsigned int mtu);
+ int pon_conduit_channel_set(struct pon_dev *pdev, unsigned int channel,
+ 			    bool on);
++void pon_conduit_stats_add(struct pon_dev *pdev,
++			   struct rtnl_link_stats64 *stats);
+ int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
+ 		     void *type_data);
+ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -507,6 +507,28 @@ enum pon_rx_result {
+ 	PON_RX_DELIVER,
+ };
+ 
++/**
++ * struct pon_conduit_stats - Ethernet frames a forwarding engine carried
++ * @rx_packets: frames from a GEM port of the PON data interface
++ * @rx_bytes: bytes of @rx_packets
++ * @tx_packets: frames to a GEM port of the PON data interface, without the
++ *		frames of @tx_dropped
++ * @tx_bytes: bytes of @tx_packets (and of @tx_dropped if the hardware does not
++ *	      count them apart)
++ * @tx_dropped: frames that the engine sent and the conduit refused
++ *
++ * Counts only the frames of offloaded flows, which no driver of a network
++ * device sees. The core zeroes the struct before the call and the driver
++ * fills what it counts.
++ */
++struct pon_conduit_stats {
++	u64 rx_packets;
++	u64 rx_bytes;
++	u64 tx_packets;
++	u64 tx_bytes;
++	u64 tx_dropped;
++};
++
+ /**
+  * struct pon_conduit_ops - what the Ethernet driver does for a PON MAC
+  * @xmit: queue one frame on the conduit's rings with a descriptor built from
+@@ -574,6 +596,18 @@ struct pon_conduit_ops {
+ 	 */
+ 	int (*channel_set)(struct net_device *conduit, unsigned int channel,
+ 			   bool on);
++
++	/**
++	 * @stats_get: read the totals of the frames that the forwarding
++	 *	       engine carried for the PON data interface, optional.
++	 *	       A frame that the CPU received or sent is not part of
++	 *	       them. A total never goes back while the conduit is
++	 *	       registered. Called under rcu_read_lock() from any
++	 *	       reader of the statistics and from several at once,
++	 *	       must not sleep.
++	 */
++	void (*stats_get)(struct net_device *conduit,
++			  struct pon_conduit_stats *stats);
+ };
+ 
+ /**
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -813,6 +813,32 @@ int pon_conduit_xmit(struct pon_dev *pdev, struct sk_buff *skb,
+ }
+ EXPORT_SYMBOL_GPL(pon_conduit_xmit);
+ 
++/**
++ * pon_conduit_stats_add() - add the offloaded frames to the statistics
++ * @pdev:	PON device structure
++ * @stats:	the statistics of the PON data interface, filled with what its
++ *		driver counted
++ */
++void pon_conduit_stats_add(struct pon_dev *pdev,
++			   struct rtnl_link_stats64 *stats)
++{
++	struct pon_conduit_stats offloaded = {};
++	struct pon_conduit *entry;
++
++	rcu_read_lock();
++	entry = rcu_dereference(pdev->conduit);
++	if (entry && entry->ops->stats_get)
++		entry->ops->stats_get(entry->netdev, &offloaded);
++	rcu_read_unlock();
++
++	stats->rx_packets += offloaded.rx_packets;
++	stats->rx_bytes += offloaded.rx_bytes;
++	stats->tx_packets += offloaded.tx_packets;
++	stats->tx_bytes += offloaded.tx_bytes;
++	stats->tx_dropped += offloaded.tx_dropped;
++}
++EXPORT_SYMBOL_GPL(pon_conduit_stats_add);
++
+ /**
+  * pon_dev_rx() - hand one received frame to the core
+  * @pdev:	PON device structure
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -3256,6 +3256,66 @@ static void pon_flow_block_no_op_test(struct kunit *test)
+ 	t_flow_block_unbind(test, &block);
+ }
+ 
++/**
++ * t_stats_expect() - check what pon_conduit_stats_add() adds
++ * @ctx:	the test context
++ * @rx_packets:	the expected received frames
++ * @rx_bytes:	the expected received bytes
++ * @tx_packets:	the expected sent frames
++ * @tx_bytes:	the expected sent bytes
++ * @tx_dropped:	the expected dropped frames
++ *
++ * The counters start from fixed values. The receive drops must stay as
++ * they were.
++ */
++static void t_stats_expect(struct pon_test_ctx *ctx, u64 rx_packets,
++			   u64 rx_bytes, u64 tx_packets, u64 tx_bytes,
++			   u64 tx_dropped)
++{
++	struct rtnl_link_stats64 stats = {
++		.rx_packets = 1,
++		.rx_bytes = 2,
++		.tx_packets = 3,
++		.tx_bytes = 4,
++		.rx_dropped = 5,
++		.tx_dropped = 6,
++	};
++
++	pon_conduit_stats_add(ctx->pdev, &stats);
++	KUNIT_EXPECT_EQ(ctx->test, stats.rx_packets, 1 + rx_packets);
++	KUNIT_EXPECT_EQ(ctx->test, stats.rx_bytes, 2 + rx_bytes);
++	KUNIT_EXPECT_EQ(ctx->test, stats.tx_packets, 3 + tx_packets);
++	KUNIT_EXPECT_EQ(ctx->test, stats.tx_bytes, 4 + tx_bytes);
++	KUNIT_EXPECT_EQ(ctx->test, stats.rx_dropped, 5);
++	KUNIT_EXPECT_EQ(ctx->test, stats.tx_dropped, 6 + tx_dropped);
++}
++
++static void pon_stats_conduit_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	ctx->conduit_stats.rx_packets = 10;
++	ctx->conduit_stats.rx_bytes = 0x100000000ULL;
++	ctx->conduit_stats.tx_packets = 30;
++	ctx->conduit_stats.tx_bytes = 0x200000000ULL;
++	ctx->conduit_stats.tx_dropped = 50;
++	t_stats_expect(ctx, 0, 0, 0, 0, 0);
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	t_stats_expect(ctx, 10, 0x100000000ULL, 30, 0x200000000ULL, 50);
++
++	pon_conduit_unregister(ctx->conduit);
++	t_stats_expect(ctx, 0, 0, 0, 0, 0);
++}
++
++static void pon_stats_no_op_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_conduit_bare_register(test, false), 0);
++	t_stats_expect(ctx, 0, 0, 0, 0, 0);
++}
++
+ static void pon_flow_block_command_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3383,6 +3443,8 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_offload_unregistering_test),
+ 	KUNIT_CASE(pon_flow_block_no_op_test),
+ 	KUNIT_CASE(pon_flow_block_command_test),
++	KUNIT_CASE(pon_stats_conduit_test),
++	KUNIT_CASE(pon_stats_no_op_test),
+ 	{}
+ };
+ 
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -800,12 +800,24 @@ static int pon_test_conduit_channel_set(struct net_device *conduit,
+ 	return ctx->conduit_channel_err;
+ }
+ 
++/**
++ * pon_test_conduit_stats_get() - the stats_get op of the test conduit
++ * @conduit:	the conduit
++ * @stats:	filled in with the counters the test set
++ */
++static void pon_test_conduit_stats_get(struct net_device *conduit,
++				       struct pon_conduit_stats *stats)
++{
++	*stats = pon_test_conduit_ctx(conduit)->conduit_stats;
++}
++
+ static const struct pon_conduit_ops pon_test_conduit_ops = {
+ 	.xmit		= pon_test_conduit_xmit,
+ 	.setup_tc	= pon_test_conduit_setup_tc,
+ 	.flow_setup	= pon_test_conduit_flow_setup,
+ 	.flow_flush	= pon_test_conduit_flow_flush,
+ 	.channel_set	= pon_test_conduit_channel_set,
++	.stats_get	= pon_test_conduit_stats_get,
+ };
+ 
+ /**
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -139,6 +139,7 @@ struct pon_test_ctx {
+ 	unsigned int conduit_channel_flushes;
+ 	bool conduit_channel_on;
+ 	int conduit_channel_err;
++	struct pon_conduit_stats conduit_stats;
+ 	unsigned int conduit_addr_sets;
+ 	int conduit_addr_err;
+ 	unsigned int conduit_mtu_sets;

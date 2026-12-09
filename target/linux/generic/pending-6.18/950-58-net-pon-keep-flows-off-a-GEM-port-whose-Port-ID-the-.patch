@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 17:31:20 +0100
+Subject: [PATCH] net: pon: keep flows off a GEM port whose Port-ID the OMCC
+ has
+
+The Configure_Port-ID message of ITU-T G.984.3 clause 9.2.3.14 sets no
+range for the Port-ID of the OMCC, so the OLT can name the Port-ID of a
+GEM port that userspace created. The MAC then gives the Port-ID to the
+OMCC and the driver sends no data on the GEM port. A flow that a
+forwarding engine had offloaded onto the GEM port went on. A new flow
+could be offloaded too.
+
+Have pon_netdev_info_get() refuse a GEM port while the OMCC has its
+Port-ID. Have pon_dev_omcc_update() drop the offloaded flows of a device
+in the GPON mode. The driver calls it when the OLT assigned or took away
+the GEM port of the OMCC, which are the two moments at which the answer
+of pon_netdev_info_get() changes.
+
+Userspace sees the cause in the omcc-port-id attribute of dev-get.
+
+A KUnit case moves the OMCC onto the Port-ID of a GEM port and back.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/pon.h           |  1 +
+ net/pon/pon_offload.c   | 12 +++++++-----
+ net/pon/pon_state.c     | 33 +++++++++++++++++++++++++++++++--
+ net/pon/tests/conduit.c | 39 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 78 insertions(+), 7 deletions(-)
+
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -119,6 +119,7 @@ void pon_led_los_update(struct pon_dev *pdev);
+ void pon_dev_carrier_update(struct pon_dev *pdev);
+ int pon_dev_default_alloc_id(struct pon_dev *pdev, u16 *alloc_id);
+ int pon_dev_omcc_port(struct pon_dev *pdev, u16 *port_id);
++bool pon_dev_omcc_port_is(struct pon_dev *pdev, u16 gem_id);
+ int pon_dev_omcc_ready(struct pon_dev *pdev, bool *ready);
+ int pon_dev_fec_refresh(struct pon_dev *pdev);
+ 
+--- a/net/pon/pon_offload.c
++++ b/net/pon/pon_offload.c
+@@ -431,10 +431,11 @@ static int pon_offload_tags_get(struct pon_dev *pdev,
+  *
+  * Return: 0, -ENODEV when @dev is not a PON network device, -EOPNOTSUPP
+  * without a key for a mapper, while pon_offload_block_set() keeps the flows
+- * in software, when the GEM port refuses to be offloaded or when the tags of
+- * the flow are not known, -ENOENT when no
+- * rule takes it or the GEM port is gone, -ENOLINK while that GEM port has no
+- * transmit channel, or -ENETDOWN outside O5 or without a conduit.
++ * in software, when the GEM port refuses to be offloaded, while the OMCC has
++ * the Port-ID of the GEM port or when the tags of the flow are not known,
++ * -ENOENT when no rule takes it or the GEM port is gone, -ENOLINK while that
++ * GEM port has no transmit channel, or -ENETDOWN outside O5 or without a
++ * conduit.
+  */
+ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+ 			struct pon_netdev_info *info)
+@@ -464,7 +465,8 @@ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+ 		goto out;
+ 	}
+ 
+-	if (pon_offload_blocked(pdev) || gem->cfg.no_offload) {
++	if (pon_offload_blocked(pdev) || gem->cfg.no_offload ||
++	    pon_dev_omcc_port_is(pdev, gem_id)) {
+ 		ret = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -293,6 +293,25 @@ int pon_dev_omcc_port(struct pon_dev *pdev, u16 *port_id)
+ 	return pdev->ops->omcc_port(pdev, port_id);
+ }
+ 
++/**
++ * pon_dev_omcc_port_is() - test whether a Port-ID is that of the OMCC
++ * @pdev:	PON device structure
++ * @gem_id:	the Port-ID of a GEM port
++ *
++ * A G-PON OLT can give the OMCC the Port-ID of a GEM port that userspace
++ * created (ITU-T G.984.3 clause 9.2.3.14 sets no range). The OMCC then has
++ * the Port-ID and the GEM port carries no data until the OMCC leaves it.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true while pon_dev_omcc_port() answers @gem_id.
++ */
++bool pon_dev_omcc_port_is(struct pon_dev *pdev, u16 gem_id)
++{
++	u16 port_id;
++
++	return !pon_dev_omcc_port(pdev, &port_id) && port_id == gem_id;
++}
++
+ /**
+  * pon_dev_omcc_ready() - test whether the OMCC can carry an OMCI PDU
+  * @pdev:	PON device structure
+@@ -337,6 +356,11 @@ int pon_dev_omcc_ready(struct pon_dev *pdev, bool *ready)
+  * other than at the last call. A repeat is a no-op, so a driver that takes the
+  * GEM port of the OMCC away and sets it again calls this once, afterwards.
+  *
++ * In the GPON mode the Port-ID of the OMCC can be that of a GEM port with
++ * offloaded flows. pon_netdev_info_get() refuses such a GEM port. So every
++ * call drops the offloaded flows, in the instance's context afterwards, as
++ * pon_offload_flush_sched() explains.
++ *
+  * pon_dev_state_report() calls this for every activation edge. The driver of
+  * a G-PON MAC calls it when the OLT assigned or took away the GEM port of the
+  * OMCC in O5. Call with @pdev->lock held, from the instance's work or from a
+@@ -349,8 +373,13 @@ void pon_dev_omcc_update(struct pon_dev *pdev)
+ 
+ 	lockdep_assert_held(&pdev->lock);
+ 
+-	if (pdev->going_away || pon_dev_omcc_ready(pdev, &ready) ||
+-	    ready == pdev->omcc_up)
++	if (pdev->going_away)
++		return;
++
++	if (pdev->mode == PON_MODE_GPON)
++		pon_offload_flush_sched(pdev);
++
++	if (pon_dev_omcc_ready(pdev, &ready) || ready == pdev->omcc_up)
+ 		return;
+ 
+ 	pdev->omcc_up = ready;
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -2055,6 +2055,44 @@ static void pon_offload_info_gem_test(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, info.conduit);
+ }
+ 
++static void pon_offload_info_omcc_port_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {};
++	struct net_device *dev;
++	unsigned int flushes;
++
++	pon_test_ops_set(ctx, &pon_test_ops_full);
++	mutex_lock(&ctx->pdev->lock);
++	ctx->pdev->mode = PON_MODE_GPON;
++	mutex_unlock(&ctx->pdev->lock);
++	pon_test_activate(ctx);
++	pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++	pon_test_alloc_bind(ctx, T_TCONT_ALLOC_ID);
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	KUNIT_ASSERT_EQ(test, pon_netdev_info_get(dev, NULL, &info), 0);
++	pon_netdev_info_put(&info);
++	pon_test_work_flush(ctx->pdev);
++	flushes = ctx->conduit_flushes;
++
++	ctx->omcc_port = T_GEM_ID;
++	pon_test_omcc_set(ctx, true);
++	pon_test_work_flush(ctx->pdev);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes + 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	KUNIT_EXPECT_EQ(test, pon_netdev_info_get(dev, NULL, &info),
++			-EOPNOTSUPP);
++
++	pon_test_omcc_set(ctx, false);
++	pon_test_work_flush(ctx->pdev);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes + 2);
++	KUNIT_ASSERT_EQ(test, pon_netdev_info_get(dev, NULL, &info), 0);
++	pon_netdev_info_put(&info);
++}
++
+ static void pon_offload_info_main_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4077,6 +4115,7 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_offload_blocked_unregister_test),
+ 	KUNIT_CASE(pon_offload_info_plain_test),
+ 	KUNIT_CASE(pon_offload_info_gem_test),
++	KUNIT_CASE(pon_offload_info_omcc_port_test),
+ 	KUNIT_CASE(pon_offload_info_main_test),
+ 	KUNIT_CASE(pon_offload_info_mapper_test),
+ 	KUNIT_CASE(pon_offload_info_push_test),

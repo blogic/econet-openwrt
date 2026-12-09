@@ -147,7 +147,7 @@ Signed-off-by: John Crispin <john@phrozen.org>
  	bool
 --- a/net/Kconfig
 +++ b/net/Kconfig
-@@ -492,7 +492,7 @@ config NET_DEVLINK
+@@ -493,7 +493,7 @@ config NET_DEVLINK
  	default n
  
  config PAGE_POOL

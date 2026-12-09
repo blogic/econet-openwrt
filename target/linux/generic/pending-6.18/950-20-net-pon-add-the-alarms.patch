@@ -1,0 +1,651 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 1 Oct 2026 10:38:35 +0200
+Subject: [PATCH] net: pon: add the alarms
+
+ITU-T G.9807.1 Table C.14.3 lists the defects an ONU detects. Each one
+is a level, not an edge: it holds while its detection condition holds
+and ends with its cancellation condition. The table has the ONU give a
+visual indication of a defect and signal it on the user side, which is
+the job of userspace, so the kernel has to carry the set of raised
+defects across its boundary.
+
+Add the alarm enum to the uapi with its first member, lods: the
+downstream synchronization state machine is in the Hunt or Pre-Sync
+state. Add the alarm attribute set, with the device id and the alarms
+bitmask, alarm-get with a dump and alarm-ntf on the state multicast
+group. alarm-ntf sends the whole bitmap on every change, in the format
+of the alarm-get reply, so a listener that misses one notification is
+correct again after the next one and alarm-get always carries the
+truth. Nothing has to be replayed or sequenced.
+
+In G-PON the alarm covers LOS and LOF of ITU-T G.984.3 clause 11.1.2.
+
+Add pon_dev_alarm_set() for a PON MAC driver. The MAC detects a defect
+in its interrupt handler, so the upcall is safe from any context: it
+changes the bitmap of the instance with an atomic bit operation and
+queues a work item that publishes it from the instance's context,
+with the instance lock held. Reporting a level that is already set
+does nothing, so a driver may report the level as often as it likes.
+The bitmap travels as one 32 bit attribute, which bounds the enum at
+32 members.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  60 ++++++++++++++-
+ Documentation/networking/pon.rst     |  38 +++++----
+ include/net/pon/functions.h          |   1 +
+ include/net/pon/types.h              |  10 ++-
+ include/uapi/linux/pon.h             |  27 ++++++-
+ net/pon/Makefile                     |   2 +-
+ net/pon/pon-nl-gen.c                 |  19 +++++
+ net/pon/pon-nl-gen.h                 |   2 +
+ net/pon/pon.h                        |   3 +
+ net/pon/pon_alarm.c                  |  77 +++++++++++++++++++
+ net/pon/pon_main.c                   |   1 +
+ net/pon/pon_nl.c                     | 111 +++++++++++++++++++++++++++
+ net/pon/pon_state.c                  |   4 +-
+ 13 files changed, 337 insertions(+), 18 deletions(-)
+ create mode 100644 net/pon/pon_alarm.c
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -36,7 +36,8 @@ definitions:
+     name: event-type
+     doc: |
+       Discrete events reported by the driver, each one a thing that
+-      happened rather than a state. A PLOAM transition goes through
++      happened rather than a state. A condition that lasts is an alarm and
++      goes through alarm-ntf and a PLOAM transition goes through
+       ploam-ntf.
+     entries:
+       -
+@@ -124,6 +125,23 @@ definitions:
+           Unicast encryption of the downstream only, with the keys the ONU
+           generates.
+ 
++  -
++    type: enum
++    name: alarm
++    doc: |
++      ONU defects of ITU-T G.9807.1 Table C.14.3 and of ITU-T G.984.3
++      clause 11.1.2. Each one is a level, not an edge: the driver raises it
++      while the condition holds and clears it when the condition ends, so a
++      lost notification costs nothing and alarm-get always carries the truth.
++    entries:
++      -
++        name: lods
++        doc: |
++          Loss of downstream synchronization: the downstream
++          synchronization state machine is in the Hunt or Pre-Sync state.
++          For a device in the gpon mode it is the state machine of ITU-T
++          G.984.3 clause 8.1.3.1 and the alarm covers both LOS and LOF of
++          clause 11.1.2.
+   -
+     type: enum
+     name: tc-stats-group
+@@ -683,6 +701,22 @@ attribute-sets:
+           OMCI PDUs from the registered socket that the MAC refused,
+           monotonic.
+         type: uint
++  -
++    name: alarm
++    attributes:
++      -
++        name: dev-id
++        doc: PON device ID.
++        type: u32
++        checks:
++          min: 1
++      -
++        name: alarms
++        doc: Bitmask of the alarms raised now.
++        type: u32
++        enum: alarm
++        enum-as-flags: true
++
+ operations:
+   list:
+     -
+@@ -1104,6 +1138,30 @@ operations:
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+ 
++    -
++      name: alarm-get
++      doc: Get the alarms raised on one device, or dump every device.
++      attribute-set: alarm
++      do:
++        request:
++          attributes:
++            - dev-id
++        reply: &alarm-all
++          attributes:
++            - dev-id
++            - alarms
++        pre: pon-device-get-locked
++        post: pon-device-unlock
++      dump:
++        reply: *alarm-all
++    -
++      name: alarm-ntf
++      doc: |
++        The set of raised alarms changed. The whole bitmap is sent, so a
++        reader that misses one notification is still correct after the next.
++      notify: alarm-get
++      mcgrp: state
++
+ mcast-groups:
+   list:
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -13,13 +13,13 @@ many ONUs over a shared fiber. Downstream is a broadcast the ONU filters.
+ Upstream is time division multiple access and an ONU may only transmit inside
+ the windows the OLT grants it.
+ 
+-The subsystem implements ITU-T G.9807.1 (XGS-PON): the PLOAM codec and the
+-identifier ranges are those of G.9807.1. The uapi also reserves the modes of
+-G.984 (GPON) and G.987 (XG-PON) for later drivers, as well as the activation
+-state o3 of G.984.3. The core implements none of those systems. A device lists
+-the modes it supports in its capabilities. The core refuses any other mode.
+-The subsystem does not cover EPON, which is IEEE 802.3ah and a different
+-access method.
++The subsystem implements ITU-T G.9807.1 (XGS-PON): the PLOAM codec, the
++identifier ranges and the alarm set are those of G.9807.1. The uapi also
++reserves the modes of G.984 (GPON) and G.987 (XG-PON) for later drivers, as
++well as the activation state o3 of G.984.3. The core implements none of those
++systems. A device lists the modes it supports in its capabilities. The core
++refuses any other mode. The subsystem does not cover EPON, which is IEEE
++802.3ah and a different access method.
+ 
+ The terms are those of the ITU-T Recommendations. PLOAM is the physical layer
+ operations, administration and maintenance channel, over which the OLT
+@@ -49,11 +49,15 @@ GEM port
+   GEM port (equal to the ONU-ID, OMCI only) and 65535 for the idle GEM port,
+   so the uapi takes only 1021 to 65534.
+ 
+-One more object supports them:
++Two more objects support them:
+ 
+ 802.1p mapper rule
+   The GEM port that the upstream frames of one P-bit of a mapper go to.
+ 
++Alarm
++  An ONU defect. Alarms are levels, not edges: the driver raises one while the
++  condition holds and clears it when it ends.
++
+ Activation
+ ==========
+ 
+@@ -368,6 +372,7 @@ it. Every object can be listed, watched and read back:
+ ``tcont-get``       T-CONTs, with a dump
+ ``gem-get``         GEM ports, with a dump
+ ``gem-map-get``     802.1p mapper rules, a dump
++``alarm-get``       the raised alarms, with a dump
+ ``gem-stats-get``   per GEM port counters, with a dump
+ ``fec-get``         the FEC counters of one device
+ ``tc-stats-get``    the TC layer counters of one device
+@@ -381,7 +386,7 @@ is no sequence number: a listener that overruns its socket re-reads.
+ objects go without a notification of their own. The notifications go to two
+ multicast groups. ``mgmt`` carries the object notifications, those of the
+ devices, the T-CONTs, the GEM ports and the mapper rules. ``state`` carries
+-``ploam-ntf`` and ``event-ntf``.
++``ploam-ntf``, ``event-ntf`` and ``alarm-ntf``.
+ 
+ The dumps of the T-CONTs, the GEM ports, the mapper rules and the counters
+ take an optional device ID and then list the objects of that device only. A
+@@ -430,10 +435,11 @@ every device. They count the channel, not a GEM port.
+ above. ``omci-ntf`` goes to the owner of the channel alone and to no
+ multicast group.
+ 
+-``ploam-ntf`` reports every activation transition. ``event-ntf`` reports the
+-things that genuinely happen once rather than lasting: a MIB reset request, a
+-reboot request and the assignment and the deallocation of an alloc-id. Each
+-type names its arguments, ``depth`` and ``image`` for the reboot request and
++``ploam-ntf`` reports every activation transition. ``alarm-ntf`` sends the
++whole alarm bitmap on every change. ``event-ntf`` reports the things that
++genuinely happen once rather than lasting: a MIB reset request, a reboot
++request and the assignment and the deallocation of an alloc-id. Each type
++names its arguments, ``depth`` and ``image`` for the reboot request and
+ ``alloc-id`` for the alloc-id events, so a reader does not decode one number
+ two ways.
+ 
+@@ -473,6 +479,9 @@ The kernel-internal interfaces, pulled from the source.
+ .. kernel-doc:: net/pon/pon_work.c
+    :doc: The lent context
+ 
++.. kernel-doc:: net/pon/pon_alarm.c
++   :doc: Alarms
++
+ .. kernel-doc:: include/net/pon/ploam.h
+    :doc: The PLOAM vocabulary
+ 
+@@ -502,5 +511,8 @@ The kernel-internal interfaces, pulled from the source.
+ .. kernel-doc:: net/pon/pon_tc.c
+    :export:
+ 
++.. kernel-doc:: net/pon/pon_alarm.c
++   :export:
++
+ .. kernel-doc:: net/pon/pon_ploam_msg.c
+    :export:
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -62,6 +62,7 @@ void pon_dev_put(struct pon_dev *pdev);
+ int pon_dev_state_report(struct pon_dev *pdev,
+ 			 enum pon_ploam_state state);
+ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev);
++void pon_dev_alarm_set(struct pon_dev *pdev, u32 alarm, bool raised);
+ void pon_dev_fec_stats(struct pon_dev *pdev, struct ethtool_fec_stats *stats);
+ int pon_dev_fec_param(struct pon_dev *pdev, struct ethtool_fecparam *fec);
+ enum pon_rx_result pon_dev_rx(struct pon_dev *pdev, struct sk_buff *skb,
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -21,6 +21,7 @@ struct pon_conduit;
+ struct pon_dev;
+ struct pon_work;
+ 
++#define PON_ALARM_COUNT		(PON_ALARM_LODS + 1)
+ #define PON_TX_CHANNELS		(U8_MAX + 1)
+ 
+ typedef void (*pon_work_func_t)(struct pon_dev *pdev, struct pon_work *work);
+@@ -455,7 +456,8 @@ struct pon_conduit_ops {
+  * @caps: device capabilities
+  * @drv_priv: driver priv pointer
+  * @lock: instance lock and the driver's upcalls. It protects every field
+- *	  below it, with these exceptions. @conduit is @pon_devs_lock's. The
++ *	  below it, with these exceptions. @alarms changes with atomic bit
++ *	  operations from hard interrupt. @conduit is @pon_devs_lock's. The
+  *	  OMCI fields name their own rules. @ploam and @going_away are
+  *	  written under the lock and read without it through READ_ONCE()
+  * @refcnt: reference count for the instance
+@@ -463,6 +465,10 @@ struct pon_conduit_ops {
+  * @mode: active mode, enum pon_mode
+  * @ploam: activation state as the driver last reported it
+  * @enabled: the upstream link was last started rather than stopped
++ * @alarms: the ONU alarms raised now, one bit per enum pon_alarm, changed
++ *	    with atomic bit operations so that a driver may report from any
++ *	    context
++ * @alarm_work: publishes @alarms once the instance's context is available
+  * @omci_portid: netlink port id of the socket that owns the OMCI channel, 0
+  *		 when none does, changed with cmpxchg, because a socket that
+  *		 closes gives it up without the lock
+@@ -532,6 +538,7 @@ struct pon_dev {
+ 	enum pon_mode mode;
+ 	enum pon_ploam_state ploam;
+ 	bool enabled;
++	unsigned long alarms;
+ 	struct {
+ 		u8 serial[PON_SERIAL_LEN];
+ 		bool serial_set;
+@@ -550,6 +557,7 @@ struct pon_dev {
+ 	/* guards @work_list, taken from hard interrupt */
+ 	spinlock_t work_lock;
+ 
++	struct pon_work alarm_work;
+ 	u32 omci_portid;
+ 	struct sk_buff_head omci_rxq;
+ 	struct pon_work omci_rx_work;
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -37,7 +37,8 @@ enum pon_ploam_state {
+ 
+ /**
+  * enum pon_event_type - Discrete events reported by the driver, each one a
+- *   thing that happened rather than a state. A PLOAM transition goes through
++ *   thing that happened rather than a state. A condition that lasts is an
++ *   alarm and goes through alarm-ntf and a PLOAM transition goes through
+  *   ploam-ntf.
+  * @PON_EVENT_TYPE_MIB_RESET_REQ: The OLT requested an OMCI MIB reset (reboot
+  *   request, depth 0). ITU-T G.984.3 has no such message.
+@@ -106,6 +107,20 @@ enum pon_gem_key_ring {
+ 	PON_GEM_KEY_RING_UNICAST_DOWNSTREAM,
+ };
+ 
++/**
++ * enum pon_alarm - ONU defects of ITU-T G.9807.1 Table C.14.3 and of ITU-T
++ *   G.984.3 clause 11.1.2. Each one is a level, not an edge: the driver raises
++ *   it while the condition holds and clears it when the condition ends, so a
++ *   lost notification costs nothing and alarm-get always carries the truth.
++ * @PON_ALARM_LODS: Loss of downstream synchronization: the downstream
++ *   synchronization state machine is in the Hunt or Pre-Sync state. For a
++ *   device in the gpon mode it is the state machine of ITU-T G.984.3 clause
++ *   8.1.3.1 and the alarm covers both LOS and LOF of clause 11.1.2.
++ */
++enum pon_alarm {
++	PON_ALARM_LODS,
++};
++
+ /**
+  * enum pon_tc_stats_group - The groups of counters of the transmission
+  *   convergence layer. Each one holds the counters of one performance
+@@ -288,6 +303,14 @@ enum {
+ 	PON_A_OMCI_STATS_MAX = (__PON_A_OMCI_STATS_MAX - 1)
+ };
+ 
++enum {
++	PON_A_ALARM_DEV_ID = 1,
++	PON_A_ALARM_ALARMS,
++
++	__PON_A_ALARM_MAX,
++	PON_A_ALARM_MAX = (__PON_A_ALARM_MAX - 1)
++};
++
+ enum {
+ 	PON_CMD_DEV_GET = 1,
+ 	PON_CMD_DEV_SET,
+@@ -319,6 +342,8 @@ enum {
+ 	PON_CMD_FEC_GET,
+ 	PON_CMD_TC_STATS_GET,
+ 	PON_CMD_OMCI_STATS_GET,
++	PON_CMD_ALARM_GET,
++	PON_CMD_ALARM_NTF,
+ 
+ 	__PON_CMD_MAX,
+ 	PON_CMD_MAX = (__PON_CMD_MAX - 1)
+--- a/net/pon/Makefile
++++ b/net/pon/Makefile
+@@ -3,7 +3,7 @@
+ obj-$(CONFIG_PON) += pon.o
+ 
+ pon-y := pon_main.o pon_nl.o pon_omci.o pon_gem.o pon_conduit.o pon_tc.o \
+-	 pon_work.o pon_state.o pon_ploam_msg.o pon_mapper.o \
++	 pon_work.o pon_state.o pon_alarm.o pon_ploam_msg.o pon_mapper.o \
+ 	 pon_link.o pon-nl-gen.o
+ 
+ obj-$(CONFIG_PON_KUNIT_TEST) += tests/
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -163,6 +163,11 @@ static const struct nla_policy pon_omci_stats_get_nl_policy[PON_A_OMCI_STATS_DEV
+ 	[PON_A_OMCI_STATS_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ };
+ 
++/* PON_CMD_ALARM_GET - do */
++static const struct nla_policy pon_alarm_get_nl_policy[PON_A_ALARM_DEV_ID + 1] = {
++	[PON_A_ALARM_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
++};
++
+ /* Ops table for pon */
+ static const struct genl_split_ops pon_nl_ops[] = {
+ 	{
+@@ -342,6 +347,20 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.maxattr	= PON_A_OMCI_STATS_DEV_ID,
+ 		.flags		= GENL_CMD_CAP_DO,
+ 	},
++	{
++		.cmd		= PON_CMD_ALARM_GET,
++		.pre_doit	= pon_device_get_locked,
++		.doit		= pon_nl_alarm_get_doit,
++		.post_doit	= pon_device_unlock,
++		.policy		= pon_alarm_get_nl_policy,
++		.maxattr	= PON_A_ALARM_DEV_ID,
++		.flags		= GENL_CMD_CAP_DO,
++	},
++	{
++		.cmd	= PON_CMD_ALARM_GET,
++		.dumpit	= pon_nl_alarm_get_dumpit,
++		.flags	= GENL_CMD_CAP_DUMP,
++	},
+ };
+ 
+ static const struct genl_multicast_group pon_nl_mcgrps[] = {
+--- a/net/pon/pon-nl-gen.h
++++ b/net/pon/pon-nl-gen.h
+@@ -40,6 +40,8 @@ int pon_nl_gem_stats_get_dumpit(struct sk_buff *skb,
+ int pon_nl_fec_get_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_tc_stats_get_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_omci_stats_get_doit(struct sk_buff *skb, struct genl_info *info);
++int pon_nl_alarm_get_doit(struct sk_buff *skb, struct genl_info *info);
++int pon_nl_alarm_get_dumpit(struct sk_buff *skb, struct netlink_callback *cb);
+ 
+ enum {
+ 	PON_NLGRP_MGMT,
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -101,12 +101,15 @@ void pon_nl_obj_gen_inc(void);
+ void pon_nl_notify_dev(struct pon_dev *pdev, u32 cmd);
+ void pon_nl_notify_ploam(struct pon_dev *pdev);
+ void pon_nl_notify_event(struct pon_dev *pdev, const struct pon_event *ev);
++void pon_nl_notify_alarm(struct pon_dev *pdev);
+ void pon_nl_notify_tcont(struct pon_dev *pdev, struct pon_tcont *tcont,
+ 			 u32 cmd);
+ void pon_nl_notify_gem(struct pon_dev *pdev, struct pon_gem *gem, u32 cmd);
+ void pon_nl_notify_gem_map(struct pon_dev *pdev, struct pon_gem_map *map,
+ 			   u32 cmd);
+ 
++void pon_alarm_init(struct pon_dev *pdev);
++
+ void pon_dev_carrier_update(struct pon_dev *pdev);
+ int pon_dev_fec_refresh(struct pon_dev *pdev);
+ 
+--- /dev/null
++++ b/net/pon/pon_alarm.c
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/bitops.h>
++#include <linux/build_bug.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++/**
++ * DOC: Alarms
++ *
++ * An ONU alarm is a level, not an edge. The driver raises one while the
++ * condition holds and clears it when the condition ends and the core keeps
++ * the whole set in one bitmap per instance. A reader that misses a
++ * notification is correct again after the next one and alarm-get always
++ * carries the truth, so nothing has to be replayed or sequenced.
++ *
++ * pon_dev_alarm_set() is callable from any context. It changes the bitmap
++ * with an atomic bit operation and leaves the notification to the instance's
++ * own context.
++ */
++
++/**
++ * pon_alarm_notify_work() - publish the alarm set
++ * @pdev:	PON device structure
++ * @work:	the instance's @alarm_work
++ *
++ * Context: The instance's context, with @pdev->lock held.
++ */
++static void pon_alarm_notify_work(struct pon_dev *pdev, struct pon_work *work)
++{
++	pon_nl_notify_alarm(pdev);
++}
++
++/**
++ * pon_alarm_init() - prepare the alarm notification of a new PON device
++ * @pdev:	PON device structure
++ *
++ * The alarm set travels as one 32 bit netlink attribute, so it holds at
++ * most 32 alarms.
++ *
++ * Context: From pon_dev_create(), before the device is published.
++ */
++void pon_alarm_init(struct pon_dev *pdev)
++{
++	BUILD_BUG_ON(PON_ALARM_COUNT > 32);
++
++	pon_work_init(&pdev->alarm_work, pon_alarm_notify_work);
++}
++
++/**
++ * pon_dev_alarm_set() - raise or clear one ONU alarm
++ * @pdev:	PON device structure
++ * @alarm:	which alarm, enum pon_alarm
++ * @raised:	true while the condition holds, false once it ends
++ *
++ * Safe from any context, hard interrupt included. Reporting an alarm that is
++ * already in the state asked for does nothing, so a driver may report the
++ * level as often as it likes.
++ */
++void pon_dev_alarm_set(struct pon_dev *pdev, u32 alarm, bool raised)
++{
++	bool changed;
++
++	if (alarm >= PON_ALARM_COUNT)
++		return;
++
++	if (raised)
++		changed = !test_and_set_bit(alarm, &pdev->alarms);
++	else
++		changed = test_and_clear_bit(alarm, &pdev->alarms);
++
++	if (changed)
++		pon_work_queue(pdev, &pdev->alarm_work);
++}
++EXPORT_SYMBOL_GPL(pon_dev_alarm_set);
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -246,6 +246,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 	INIT_LIST_HEAD(&pdev->work_list);
+ 	INIT_WORK(&pdev->work, pon_work_worker);
+ 	INIT_WORK(&pdev->tc_work, pon_dev_tc_work);
++	pon_alarm_init(pdev);
+ 	pon_fec_init(pdev);
+ 	refcount_set(&pdev->refcnt, 1);
+ 
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -303,6 +303,7 @@ int pon_device_get_locked(const struct genl_split_ops *ops,
+ 		     (int)PON_A_DEV_ID != (int)PON_A_GEM_STATS_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_FEC_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_TC_STATS_DEV_ID ||
++		     (int)PON_A_DEV_ID != (int)PON_A_ALARM_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_OMCI_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_OMCI_STATS_DEV_ID);
+ 
+@@ -2062,6 +2063,116 @@ int pon_nl_gem_stats_get_dumpit(struct sk_buff *rsp,
+ 				 pon_nl_gem_stats_fill_pos);
+ }
+ 
++/* Alarms */
++
++/**
++ * pon_nl_alarm_fill() - put the alarm bitmap of a device into an skb
++ * @pdev: the PON device
++ * @rsp: the skb to fill
++ * @info: the request, or the dump info
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -EMSGSIZE when the message does not fit.
++ */
++static int pon_nl_alarm_fill(struct pon_dev *pdev, struct sk_buff *rsp,
++			     const struct genl_info *info)
++{
++	void *hdr;
++
++	hdr = genlmsg_iput(rsp, info);
++	if (!hdr)
++		return -EMSGSIZE;
++
++	if (nla_put_u32(rsp, PON_A_ALARM_DEV_ID, pdev->id) ||
++	    nla_put_u32(rsp, PON_A_ALARM_ALARMS, READ_ONCE(pdev->alarms))) {
++		genlmsg_cancel(rsp, hdr);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(rsp, hdr);
++	return 0;
++}
++
++/**
++ * pon_nl_notify_alarm() - send the alarm notification
++ * @pdev: the PON device
++ *
++ * Sends PON_CMD_ALARM_NTF to the state group, in the format of the
++ * alarm-get reply. The whole bitmap goes out on every change, so a listener
++ * that misses a notification is correct again after the next one and never
++ * has to ask.
++ *
++ * Context: Called with @pdev->lock held. May sleep.
++ */
++void pon_nl_notify_alarm(struct pon_dev *pdev)
++{
++	struct net *net = dev_net(pdev->main_netdev);
++	struct genl_info info;
++	struct sk_buff *ntf;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (!genl_has_listeners(&pon_nl_family, net, PON_NLGRP_STATE))
++		return;
++
++	ntf = genlmsg_new(GENLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!ntf)
++		return;
++
++	genl_info_init_ntf(&info, &pon_nl_family, PON_CMD_ALARM_NTF);
++	if (pon_nl_alarm_fill(pdev, ntf, &info)) {
++		nlmsg_free(ntf);
++		return;
++	}
++
++	genlmsg_multicast_netns(&pon_nl_family, net, ntf, 0, PON_NLGRP_STATE,
++				GFP_KERNEL);
++}
++
++/**
++ * pon_nl_alarm_get_doit() - handle PON_CMD_ALARM_GET for one device
++ * @skb: the request
++ * @info: the request info, user_ptr[0] holds the device
++ *
++ * Context: Called with the device lock held by pon_device_get_locked().
++ * Return: 0, or a negative errno.
++ */
++int pon_nl_alarm_get_doit(struct sk_buff *skb, struct genl_info *info)
++{
++	return pon_nl_dev_reply(info, pon_nl_alarm_fill);
++}
++
++/**
++ * pon_nl_alarm_get_dumpit() - handle the PON_CMD_ALARM_GET dump
++ * @rsp: the skb to fill
++ * @cb: the dump callback, its context is a struct pon_nl_dump_ctx
++ *
++ * Dumps the alarms of every device in the namespace of the requesting
++ * socket.
++ *
++ * Context: Takes pon_devs_lock and each device lock in turn.
++ * Return: 0, or -EMSGSIZE when the skb is full and the dump resumes.
++ */
++int pon_nl_alarm_get_dumpit(struct sk_buff *rsp, struct netlink_callback *cb)
++{
++	struct pon_nl_dump_ctx *ctx = pon_nl_dump_ctx(cb);
++	struct pon_dev *pdev;
++	int err = 0;
++
++	mutex_lock(&pon_devs_lock);
++	xa_for_each_start(&pon_devs, ctx->dev_id, pdev, ctx->dev_id) {
++		mutex_lock(&pdev->lock);
++		if (dev_net(pdev->main_netdev) == sock_net(rsp->sk))
++			err = pon_nl_alarm_fill(pdev, rsp, genl_info_dump(cb));
++		mutex_unlock(&pdev->lock);
++		if (err)
++			break;
++	}
++	mutex_unlock(&pon_devs_lock);
++
++	return err;
++}
++
+ /**
+  * pon_nl_omci_register_doit() - handle PON_CMD_OMCI_REGISTER
+  * @skb: the request
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -271,7 +271,9 @@ EXPORT_SYMBOL_GPL(pon_dev_state_report);
+  * @pdev:	PON device structure
+  * @ev:		what happened and the arguments of its type
+  *
+- * Runs in the instance's context, with its lock held.
++ * Runs in the instance's context, with its lock held. A condition that
++ * lasts is an alarm, not an event. pon_dev_alarm_set() is the upcall
++ * that a driver may call from any context.
+  *
+  * A tcont-alloc event means the driver bound the alloc-id to a channel, so
+  * the GEM ports that ride it carry traffic from then on: the carrier may

@@ -1,0 +1,1290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Tue, 29 Sep 2026 10:29:00 +0200
+Subject: [PATCH] net: pon: add the GEM network devices and the 802.1p mapper
+
+A service that wants a network device of its own gets one per GEM port,
+created with the rtnetlink link kind "gem" on top of the PON data
+interface. The one attribute of the link kind is the GEM port ID
+(IFLA_GEM_ID in uapi/linux/if_link.h, listed in rt-link.yaml for ynl).
+It must lie in the assignable range of ITU-T G.9807.1 Table C.6.6. The
+policy of the attribute uses the full range form, because that range
+exceeds the bound NLA_POLICY_MAX() stores.
+
+The device is registered outside the instance lock and attached to its
+GEM port under it. The receive path finds it under RCU. It transmits
+through the gem_xmit callback of the driver and takes the MTU range of
+the data interface. A frame that the callback refuses is counted as
+dropped, as the data interface counts it. A driver without a gem_xmit
+callback gives the device a name, a place in the link hierarchy and
+counters. Its frames are dropped and counted. The GEM port ID of the
+device never changes, because a GEM port that carries a network device
+cannot be removed, so the transmit path reads it without a lock.
+
+As a VLAN device does, the device names the data interface as its
+link, is an upper device of it and transmits without a lock of its own
+(lltx). It stays in the network namespace of the data interface
+(netns_immutable), because the core looks a PON device up by namespace
+and the device holds its instance.
+
+An upstream frame reaches its GEM port through an 802.1p mapper (ITU-T
+G.988 clause 9.3.10): a gem-map rule maps one P-bit to a GEM port. A
+tagged frame takes the priority of its outer VLAN tag. An untagged
+frame takes its skb priority modulo 8. The core holds the rules in one
+table of eight GEM port ids per mapper, which the transmit path reads
+without a lock. A frame whose P-bit no rule maps is dropped and
+counted.
+
+The data interface is the default mapper. A network device of the link
+kind "gem-mapper", created on the data interface, is one more mapper.
+The link kind has no attribute of its own. A rule names the device by
+its ifindex. Deleting the device deletes its rules. The device can be
+a bridge port: a downstream frame on a GEM port that its rules name
+arrives on it, as clause 9.3.10 directs it to the root of the mapper. A
+GEM port with a network device of its own receives on that device.
+
+The two link kinds share their newlink checks, their MTU setup, their
+transmit path and their teardown, in pon_link.c. An address a request
+names must be a unicast Ethernet address. A module alias loads the
+core for each link kind.
+
+The gem_xmit callback belongs to the MAC driver, because only the MAC
+driver knows the transmit channel and the queue of a GEM port. It fills
+the descriptor information and hands the frame to the conduit. Both
+link kinds send through it.
+
+pon_dev_map_gem() has no caller in the core. A PON MAC driver calls it
+from the transmit path of the data interface, which it owns, so it
+needs no classifier of its own.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/rt-link.yaml |  14 +
+ include/uapi/linux/if_link.h             |  10 +
+ net/pon/pon.h                            |   3 +
+ net/pon/pon_gem.c                        | 341 ++++++++++++++++++
+ net/pon/pon_link.c                       | 424 +++++++++++++++++++++++
+ net/pon/pon_mapper.c                     | 385 ++++++++++++++++++++
+ 6 files changed, 1177 insertions(+)
+ create mode 100644 net/pon/pon_gem.c
+ create mode 100644 net/pon/pon_link.c
+ create mode 100644 net/pon/pon_mapper.c
+
+--- a/Documentation/netlink/specs/rt-link.yaml
++++ b/Documentation/netlink/specs/rt-link.yaml
+@@ -2281,6 +2281,17 @@ attribute-sets:
+         name: mode
+         type: u8
+         enum: ovpn-mode
++  -
++    name: linkinfo-gem-attrs
++    name-prefix: ifla-gem-
++    attributes:
++      -
++        name: id
++        doc: GEM port ID of the PON device the GEM network device rides.
++        type: u32
++        checks:
++          min: 1021
++          max: 65534
+ 
+ sub-messages:
+   -
+@@ -2337,6 +2348,9 @@ sub-messages:
+       -
+         value: ovpn
+         attribute-set: linkinfo-ovpn-attrs
++      -
++        value: gem
++        attribute-set: linkinfo-gem-attrs
+   -
+     name: linkinfo-member-data-msg
+     formats:
+--- a/include/uapi/linux/if_link.h
++++ b/include/uapi/linux/if_link.h
+@@ -2010,4 +2010,14 @@ enum {
+ 
+ #define IFLA_OVPN_MAX	(__IFLA_OVPN_MAX - 1)
+ 
++/* GEM section */
++
++enum {
++	IFLA_GEM_UNSPEC,
++	IFLA_GEM_ID,
++	__IFLA_GEM_MAX,
++};
++
++#define IFLA_GEM_MAX	(__IFLA_GEM_MAX - 1)
++
+ #endif /* _UAPI_LINUX_IF_LINK_H */
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -171,6 +171,9 @@ int pon_mapper_link_register(void);
+ void pon_mapper_link_unregister(void);
+ void pon_mapper_netdevs_unregister(struct pon_dev *pdev);
+ struct pon_map_table *pon_map_table_get(struct pon_dev *pdev, int ifindex);
++int pon_map_gem_claim(struct pon_dev *pdev, const struct pon_gem_map_cfg *cfg,
++		      struct netlink_ext_ack *extack);
++void pon_map_gem_release(struct pon_dev *pdev, u16 gem_id);
+ u16 pon_map_table_gem(const struct pon_map_table *table,
+ 		      const struct sk_buff *skb);
+ 
+--- /dev/null
++++ b/net/pon/pon_gem.c
+@@ -0,0 +1,341 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/etherdevice.h>
++#include <linux/if_link.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <net/rtnetlink.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++struct pon_gem_priv {
++	struct pon_link_priv link;
++	u16 gem_id;
++};
++
++static const struct netlink_range_validation pon_gem_id_range = {
++	.min = PON_GEM_PORT_ID_ASSIGNABLE_MIN,
++	.max = PON_GEM_PORT_ID_ASSIGNABLE_MAX,
++};
++
++static const struct nla_policy pon_gem_link_policy[IFLA_GEM_MAX + 1] = {
++	[IFLA_GEM_ID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_gem_id_range),
++};
++
++/**
++ * pon_gem_xmit() - send one frame on the GEM port of a GEM interface
++ * @skb:	the frame
++ * @dev:	the GEM network device
++ *
++ * Implements ndo_start_xmit.
++ *
++ * Return: NETDEV_TX_OK, always.
++ */
++static netdev_tx_t pon_gem_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct pon_gem_priv *priv = netdev_priv(dev);
++
++	return pon_link_xmit(dev, priv->gem_id, skb);
++}
++
++static const struct net_device_ops pon_gem_netdev_ops = {
++	.ndo_start_xmit		= pon_gem_xmit,
++	.ndo_change_mtu		= pon_link_change_mtu,
++	.ndo_set_mac_address	= eth_mac_addr,
++	.ndo_validate_addr	= eth_validate_addr,
++	.ndo_get_iflink		= pon_link_get_iflink,
++};
++
++/**
++ * pon_gem_netdev_id() - the GEM port a GEM network device names
++ * @dev:	a network device
++ * @gem_id:	filled in with the GEM port id on success
++ *
++ * The GEM port id is fixed for the life of the interface, so a caller that
++ * only wants to know which GEM port a device names needs no lock.
++ *
++ * Return: 0, or -ENODEV when @dev is not a GEM network device.
++ */
++int pon_gem_netdev_id(const struct net_device *dev, u16 *gem_id)
++{
++	const struct pon_gem_priv *priv;
++
++	if (dev->netdev_ops != &pon_gem_netdev_ops)
++		return -ENODEV;
++
++	priv = netdev_priv(dev);
++	*gem_id = priv->gem_id;
++
++	return 0;
++}
++
++/**
++ * pon_gem_dev_setup() - initialize a new GEM network device
++ * @dev:	the GEM network device
++ *
++ * Implements the setup op of the "gem" rtnl_link_ops.
++ */
++static void pon_gem_dev_setup(struct net_device *dev)
++{
++	pon_link_dev_setup(dev, &pon_gem_netdev_ops);
++}
++
++/**
++ * pon_gem_link_target() - the GEM object a new GEM interface is created for
++ * @pdev:	PON device structure
++ * @dev:	the new GEM network device
++ * @lower:	the lower device the request named
++ * @gem_id:	the GEM port id the request named
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: the GEM object, or ERR_PTR() of what pon_link_lower_check()
++ * refused with, -ENOENT when no GEM object has @gem_id, or -EBUSY when the
++ * GEM port has a network device already.
++ */
++static struct pon_gem *pon_gem_link_target(struct pon_dev *pdev,
++					   const struct net_device *dev,
++					   const struct net_device *lower,
++					   u16 gem_id,
++					   struct netlink_ext_ack *extack)
++{
++	struct pon_gem *gem;
++	int err;
++
++	err = pon_link_lower_check(pdev, dev, lower, extack);
++	if (err)
++		return ERR_PTR(err);
++
++	gem = pon_gem_find(pdev, gem_id);
++	if (!gem) {
++		NL_SET_ERR_MSG(extack, "no GEM object with this id");
++		return ERR_PTR(-ENOENT);
++	}
++	if (gem->gem_netdev) {
++		NL_SET_ERR_MSG(extack,
++			       "the GEM port already has a network device");
++		return ERR_PTR(-EBUSY);
++	}
++
++	return gem;
++}
++
++/**
++ * pon_gem_link_check() - check the request for a new GEM interface
++ * @pdev:	PON device structure
++ * @dev:	the new GEM network device, not registered yet
++ * @lower:	the lower device the request named
++ * @data:	the attributes of the "gem" link kind
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * The pon_link_check_t of the "gem" rtnl_link_ops. Keeps the GEM port id the
++ * request named, which the policy limits to the assignable XGEM Port-IDs of
++ * ITU-T G.9807.1 Table C.6.6.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or what pon_gem_link_target() refused with.
++ */
++static int pon_gem_link_check(struct pon_dev *pdev, struct net_device *dev,
++			      const struct net_device *lower,
++			      struct nlattr **data,
++			      struct netlink_ext_ack *extack)
++{
++	struct pon_gem_priv *priv = netdev_priv(dev);
++	struct pon_gem *gem;
++
++	priv->gem_id = nla_get_u32(data[IFLA_GEM_ID]);
++	gem = pon_gem_link_target(pdev, dev, lower, priv->gem_id, extack);
++
++	return PTR_ERR_OR_ZERO(gem);
++}
++
++/**
++ * pon_gem_link_attach() - attach a registered GEM interface to its GEM port
++ * @pdev:	PON device structure
++ * @dev:	the GEM network device, registered
++ * @lower:	the lower device the request named
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * The pon_link_attach_t of the "gem" rtnl_link_ops. Checks the target again,
++ * because the instance lock was dropped while @dev was registered. Then it
++ * links @dev and the GEM object and lets the receive path find @dev.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0, or a negative errno from pon_gem_link_target() or the xarray.
++ */
++static int pon_gem_link_attach(struct pon_dev *pdev, struct net_device *dev,
++			       const struct net_device *lower,
++			       struct netlink_ext_ack *extack)
++{
++	struct pon_gem_priv *priv = netdev_priv(dev);
++	struct pon_gem *gem;
++	int err;
++
++	lockdep_assert_held(&pdev->lock);
++
++	gem = pon_gem_link_target(pdev, dev, lower, priv->gem_id, extack);
++	if (IS_ERR(gem))
++		return PTR_ERR(gem);
++
++	err = xa_err(xa_store(&pdev->gem_netdevs, priv->gem_id, dev,
++			      GFP_KERNEL));
++	if (err)
++		return err;
++
++	priv->link.pdev = pdev;
++	gem->gem_netdev = dev;
++	rcu_assign_pointer(dev->pon_dev, pdev);
++	pon_dev_carrier_update(pdev);
++
++	return 0;
++}
++
++/**
++ * pon_gem_newlink() - create a GEM interface
++ * @dev:	the new GEM network device
++ * @params:	the attributes of the request
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Implements the newlink op of the "gem" rtnl_link_ops. The request names
++ * the PON data interface as its link and a GEM port id.
++ *
++ * Context: Called with rtnl held.
++ * Return: 0, -EINVAL for a missing GEM port id, or what pon_link_newlink()
++ * refused with.
++ */
++static int pon_gem_newlink(struct net_device *dev,
++			   struct rtnl_newlink_params *params,
++			   struct netlink_ext_ack *extack)
++{
++	struct nlattr **data = params->data;
++
++	if (!data || !data[IFLA_GEM_ID]) {
++		NL_SET_ERR_MSG(extack, "the GEM port id is required");
++		return -EINVAL;
++	}
++
++	return pon_link_newlink(dev, params, extack, pon_gem_link_check,
++				pon_gem_link_attach);
++}
++
++/**
++ * pon_gem_link_detach() - detach a GEM interface from its GEM port
++ * @pdev:	PON device structure
++ * @dev:	the GEM network device
++ *
++ * The pon_link_detach_t of the "gem" rtnl_link_ops. Unlinks @dev and the GEM
++ * object and stops the receive path from finding @dev. Does nothing for an
++ * interface that is detached already.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ */
++static void pon_gem_link_detach(struct pon_dev *pdev, struct net_device *dev)
++{
++	struct pon_gem_priv *priv = netdev_priv(dev);
++	struct pon_gem *gem;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (xa_load(&pdev->gem_netdevs, priv->gem_id) != dev)
++		return;
++
++	rcu_assign_pointer(dev->pon_dev, NULL);
++	xa_erase(&pdev->gem_netdevs, priv->gem_id);
++	gem = pon_gem_find(pdev, priv->gem_id);
++	if (gem && gem->gem_netdev == dev)
++		gem->gem_netdev = NULL;
++}
++
++/**
++ * pon_gem_dellink() - delete a GEM interface
++ * @dev:	the GEM network device
++ * @head:	the list to queue @dev on for unregistration
++ *
++ * Implements the dellink op of the "gem" rtnl_link_ops.
++ *
++ * Context: Called with rtnl held.
++ */
++static void pon_gem_dellink(struct net_device *dev, struct list_head *head)
++{
++	pon_link_dellink(dev, head, pon_gem_link_detach);
++}
++
++/**
++ * pon_gem_get_size() - the size of the link info of a GEM interface
++ * @dev:	the GEM network device
++ *
++ * Implements the get_size op of the "gem" rtnl_link_ops.
++ *
++ * Return: the room pon_gem_fill_info() needs.
++ */
++static size_t pon_gem_get_size(const struct net_device *dev)
++{
++	return nla_total_size(sizeof(u32));
++}
++
++/**
++ * pon_gem_fill_info() - put the link info of a GEM interface
++ * @skb:	the netlink message
++ * @dev:	the GEM network device
++ *
++ * Implements the fill_info op of the "gem" rtnl_link_ops. Puts the GEM
++ * port id as IFLA_GEM_ID.
++ *
++ * Return: 0, or -EMSGSIZE when @skb has no room.
++ */
++static int pon_gem_fill_info(struct sk_buff *skb, const struct net_device *dev)
++{
++	const struct pon_gem_priv *priv = netdev_priv(dev);
++
++	if (nla_put_u32(skb, IFLA_GEM_ID, priv->gem_id))
++		return -EMSGSIZE;
++
++	return 0;
++}
++
++static struct rtnl_link_ops pon_gem_link_ops = {
++	.kind		= PON_GEM_KIND,
++	.priv_size	= sizeof(struct pon_gem_priv),
++	.setup		= pon_gem_dev_setup,
++	.maxtype	= IFLA_GEM_MAX,
++	.policy		= pon_gem_link_policy,
++	.validate	= pon_link_validate,
++	.newlink	= pon_gem_newlink,
++	.dellink	= pon_gem_dellink,
++	.get_size	= pon_gem_get_size,
++	.fill_info	= pon_gem_fill_info,
++};
++MODULE_ALIAS_RTNL_LINK(PON_GEM_KIND);
++
++/**
++ * pon_gem_netdevs_unregister() - drop every GEM network device of a device
++ * @pdev:	PON device structure
++ *
++ * Called on the unregister path without rtnl or the instance lock held, see
++ * pon_link_netdevs_unregister().
++ */
++void pon_gem_netdevs_unregister(struct pon_dev *pdev)
++{
++	pon_link_netdevs_unregister(pdev, &pdev->gem_netdevs,
++				    pon_gem_link_detach);
++}
++
++/**
++ * pon_gem_link_register() - register the "gem" link type
++ *
++ * Return: 0, or the negative errno of rtnl_link_register().
++ */
++int pon_gem_link_register(void)
++{
++	return rtnl_link_register(&pon_gem_link_ops);
++}
++
++/**
++ * pon_gem_link_unregister() - unregister the "gem" link type
++ */
++void pon_gem_link_unregister(void)
++{
++	rtnl_link_unregister(&pon_gem_link_ops);
++}
+--- /dev/null
++++ b/net/pon/pon_link.c
+@@ -0,0 +1,424 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/etherdevice.h>
++#include <linux/if_link.h>
++#include <linux/netdevice.h>
++#include <net/rtnetlink.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++/**
++ * pon_link_xmit() - send one frame of a PON link on a GEM port
++ * @dev:	a GEM or gem-mapper network device
++ * @gem_id:	the GEM port, 0 when nothing maps the frame
++ * @skb:	the frame
++ *
++ * The driver's gem_xmit callback stamps the GEM port into the descriptor.
++ * Without a GEM port, without that callback, or once the driver has
++ * unregistered, the frame is dropped and counted. A frame the callback
++ * refuses is counted as dropped too: the link is down, the GEM port has no
++ * channel or the ring is full, which the data interface counts the same way.
++ *
++ * Return: NETDEV_TX_OK, always.
++ */
++netdev_tx_t pon_link_xmit(struct net_device *dev, u16 gem_id,
++			  struct sk_buff *skb)
++{
++	struct pon_link_priv *priv = netdev_priv(dev);
++	struct pon_dev *pdev = priv->pdev;
++	const struct pon_dev_ops *ops;
++	unsigned int len = skb->len;
++	int err;
++
++	rcu_read_lock();
++	ops = READ_ONCE(pdev->ops);
++	if (!gem_id || !ops || !ops->gem_xmit) {
++		rcu_read_unlock();
++		DEV_STATS_INC(dev, tx_dropped);
++		kfree_skb_reason(skb, SKB_DROP_REASON_DEV_READY);
++		return NETDEV_TX_OK;
++	}
++	err = ops->gem_xmit(pdev, gem_id, skb);
++	rcu_read_unlock();
++
++	if (err) {
++		DEV_STATS_INC(dev, tx_dropped);
++		return NETDEV_TX_OK;
++	}
++
++	dev_sw_netstats_tx_add(dev, 1, len);
++	return NETDEV_TX_OK;
++}
++
++/**
++ * pon_link_get_iflink() - the link of a PON link
++ * @dev:	a GEM or gem-mapper network device
++ *
++ * Implements ndo_get_iflink. A PON link is created on the PON data
++ * interface, so a dump names that one as its link.
++ *
++ * Return: the ifindex of the data interface, or 0 before the interface is
++ * attached.
++ */
++int pon_link_get_iflink(const struct net_device *dev)
++{
++	const struct pon_link_priv *priv = netdev_priv(dev);
++
++	if (!priv->pdev)
++		return 0;
++
++	return READ_ONCE(priv->pdev->main_netdev->ifindex);
++}
++
++/**
++ * pon_link_change_mtu() - change the MTU of a PON link
++ * @dev:	a GEM or gem-mapper network device
++ * @mtu:	the new MTU
++ *
++ * Implements ndo_change_mtu. The conduit carries the frames of every PON
++ * network device, so it must take the new MTU first.
++ *
++ * Context: Called with rtnl held.
++ * Return: 0, or what pon_conduit_mtu_set() answered.
++ */
++int pon_link_change_mtu(struct net_device *dev, int mtu)
++{
++	struct pon_link_priv *priv = netdev_priv(dev);
++	int err;
++
++	if (priv->pdev) {
++		err = pon_conduit_mtu_set(priv->pdev, dev, mtu);
++		if (err)
++			return err;
++	}
++
++	WRITE_ONCE(dev->mtu, mtu);
++
++	return 0;
++}
++
++/**
++ * pon_link_dev_destructor() - release what a PON link holds
++ * @dev:	a GEM or gem-mapper network device
++ *
++ * The priv_destructor of a PON link. Drops the reference on the instance
++ * that the newlink op took, if the interface was attached.
++ */
++static void pon_link_dev_destructor(struct net_device *dev)
++{
++	struct pon_link_priv *priv = netdev_priv(dev);
++
++	if (priv->pdev)
++		pon_dev_put(priv->pdev);
++}
++
++/**
++ * pon_link_dev_setup() - initialize a new PON link
++ * @dev:	a GEM or gem-mapper network device
++ * @ops:	the network device operations of its link kind
++ *
++ * What the setup ops of the "gem" and the "gem-mapper" rtnl_link_ops have in
++ * common.
++ */
++void pon_link_dev_setup(struct net_device *dev,
++			const struct net_device_ops *ops)
++{
++	ether_setup(dev);
++	dev->netdev_ops = ops;
++	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
++	dev->needs_free_netdev = true;
++	dev->priv_destructor = pon_link_dev_destructor;
++	dev->priv_flags |= IFF_NO_QUEUE;
++	dev->lltx = true;
++	dev->netns_immutable = true;
++	dev->max_mtu = ETH_MAX_MTU;
++}
++
++/**
++ * pon_link_validate() - check the generic attributes of a new PON link
++ * @tb:		the attributes of the request
++ * @data:	the attributes of the link kind
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Implements the validate op of the "gem" and the "gem-mapper"
++ * rtnl_link_ops. An address the request names must be a unicast Ethernet
++ * address.
++ *
++ * Return: 0, -EINVAL for an address of the wrong length, or -EADDRNOTAVAIL
++ * for one that is not unicast.
++ */
++int pon_link_validate(struct nlattr *tb[], struct nlattr *data[],
++		      struct netlink_ext_ack *extack)
++{
++	if (!tb[IFLA_ADDRESS])
++		return 0;
++
++	if (nla_len(tb[IFLA_ADDRESS]) != ETH_ALEN) {
++		NL_SET_ERR_MSG_ATTR(extack, tb[IFLA_ADDRESS],
++				    "the link address is not an Ethernet address");
++		return -EINVAL;
++	}
++	if (!is_valid_ether_addr(nla_data(tb[IFLA_ADDRESS]))) {
++		NL_SET_ERR_MSG_ATTR(extack, tb[IFLA_ADDRESS],
++				    "the link address is not unicast");
++		return -EADDRNOTAVAIL;
++	}
++
++	return 0;
++}
++
++/**
++ * pon_link_lower_check() - check the lower device of a new PON link
++ * @pdev:	PON device structure
++ * @dev:	the new network device
++ * @lower:	the lower device the request named
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -ENODEV when @pdev is not registered, or -EINVAL when @lower is
++ * not the data interface or lives in another network namespace than @dev.
++ */
++int pon_link_lower_check(struct pon_dev *pdev, const struct net_device *dev,
++			 const struct net_device *lower,
++			 struct netlink_ext_ack *extack)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	if (!pon_dev_is_registered(pdev))
++		return -ENODEV;
++
++	if (lower != pdev->main_netdev) {
++		NL_SET_ERR_MSG(extack,
++			       "lower device is not the PON data interface");
++		return -EINVAL;
++	}
++	if (!net_eq(dev_net(dev), dev_net(lower))) {
++		NL_SET_ERR_MSG(extack,
++			       "a PON link lives in its PON device's namespace");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++/**
++ * pon_link_lower_get() - the PON device a new PON link is created on
++ * @params:	the attributes of the request
++ * @lower:	filled in with the lower device the request named
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Context: Called with rtnl held.
++ * Return: the instance with a reference taken, or ERR_PTR() of -EINVAL for a
++ * missing link, -ENODEV when the link does not exist, or -EOPNOTSUPP when
++ * the link is not a PON device.
++ */
++static struct pon_dev *pon_link_lower_get(struct rtnl_newlink_params *params,
++					  struct net_device **lower,
++					  struct netlink_ext_ack *extack)
++{
++	struct nlattr **tb = params->tb;
++	struct pon_dev *pdev;
++
++	if (!tb[IFLA_LINK]) {
++		NL_SET_ERR_MSG(extack, "a lower PON device is required");
++		return ERR_PTR(-EINVAL);
++	}
++
++	*lower = __dev_get_by_index(rtnl_newlink_link_net(params),
++				    nla_get_u32(tb[IFLA_LINK]));
++	if (!*lower)
++		return ERR_PTR(-ENODEV);
++
++	rcu_read_lock();
++	pdev = rcu_dereference((*lower)->pon_dev);
++	if (pdev && !pon_dev_tryget(pdev))
++		pdev = NULL;
++	rcu_read_unlock();
++
++	if (!pdev) {
++		NL_SET_ERR_MSG(extack, "lower device is not a PON device");
++		return ERR_PTR(-EOPNOTSUPP);
++	}
++
++	return pdev;
++}
++
++/**
++ * pon_link_init() - give a new PON link its MTU, address and parent
++ * @pdev:	PON device structure
++ * @dev:	the new network device, not registered yet
++ * @lower:	the data interface
++ * @tb:	the attributes of the request
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * The link takes its MTU range from the data interface and its MTU too when
++ * the request names none. The conduit makes room for it first. The link
++ * takes the address of the data interface when the request names none. The
++ * MAC's device is its parent.
++ *
++ * Context: Called with rtnl held.
++ * Return: 0, -EINVAL for an MTU out of range, or what pon_conduit_mtu_set()
++ * answered.
++ */
++static int pon_link_init(struct pon_dev *pdev, struct net_device *dev,
++			 struct net_device *lower, struct nlattr **tb,
++			 struct netlink_ext_ack *extack)
++{
++	int err;
++
++	if (!tb[IFLA_MTU]) {
++		dev->mtu = lower->mtu;
++	} else if (dev->mtu < lower->min_mtu || dev->mtu > lower->max_mtu) {
++		NL_SET_ERR_MSG(extack,
++			       "the MTU is outside the range of the PON data interface");
++		return -EINVAL;
++	}
++	dev->min_mtu = lower->min_mtu;
++	dev->max_mtu = lower->max_mtu;
++
++	err = pon_conduit_mtu_set(pdev, dev, dev->mtu);
++	if (err) {
++		NL_SET_ERR_MSG(extack, "the conduit refused the MTU");
++		return err;
++	}
++
++	if (!tb[IFLA_ADDRESS])
++		eth_hw_addr_inherit(dev, lower);
++
++	SET_NETDEV_DEV(dev, pdev->parent);
++
++	return 0;
++}
++
++/**
++ * pon_link_newlink() - create a PON link
++ * @dev:	the new network device
++ * @params:	the attributes of the request
++ * @extack:	netlink extended ack for the reason of a refusal
++ * @check:	refuses the request for the link kind before @dev is registered
++ * @attach:	links the registered @dev to the instance for the link kind
++ *
++ * What the newlink ops of the "gem" and the "gem-mapper" rtnl_link_ops have
++ * in common. The request names the PON data interface as its link and @dev
++ * becomes an upper device of it, as a VLAN device is of its real device.
++ * @check and @attach run with the instance lock held. @attach checks the
++ * request again, because the lock was dropped while @dev was registered. On
++ * success the interface holds a reference on the instance until
++ * pon_link_dev_destructor().
++ *
++ * Context: Called with rtnl held.
++ * Return: 0, or what pon_link_lower_get(), @check, pon_link_init(), the
++ * registration, netdev_upper_dev_link() or @attach refused with.
++ */
++int pon_link_newlink(struct net_device *dev, struct rtnl_newlink_params *params,
++		     struct netlink_ext_ack *extack, pon_link_check_t check,
++		     pon_link_attach_t attach)
++{
++	struct net_device *lower;
++	struct pon_dev *pdev;
++	int err;
++
++	pdev = pon_link_lower_get(params, &lower, extack);
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++
++	mutex_lock(&pdev->lock);
++	err = check(pdev, dev, lower, params->data, extack);
++	mutex_unlock(&pdev->lock);
++	if (err)
++		goto err_put;
++
++	err = pon_link_init(pdev, dev, lower, params->tb, extack);
++	if (err)
++		goto err_put;
++
++	err = register_netdevice(dev);
++	if (err)
++		goto err_put;
++
++	err = netdev_upper_dev_link(lower, dev, extack);
++	if (err)
++		goto err_unregister;
++
++	mutex_lock(&pdev->lock);
++	err = attach(pdev, dev, lower, extack);
++	mutex_unlock(&pdev->lock);
++	if (err)
++		goto err_unlink;
++
++	return 0;
++
++err_unlink:
++	netdev_upper_dev_unlink(lower, dev);
++err_unregister:
++	unregister_netdevice(dev);
++err_put:
++	pon_dev_put(pdev);
++	return err;
++}
++
++/**
++ * pon_link_dellink() - delete a PON link
++ * @dev:	the network device
++ * @head:	the list to queue @dev on for unregistration
++ * @detach:	unlinks @dev from the instance for the link kind
++ *
++ * What the dellink ops of the "gem" and the "gem-mapper" rtnl_link_ops have
++ * in common. If the interface was attached, it stops being an upper device
++ * of the data interface and @detach runs with the instance lock held. Then
++ * @dev is queued for unregistration.
++ *
++ * Context: Called with rtnl held.
++ */
++void pon_link_dellink(struct net_device *dev, struct list_head *head,
++		      pon_link_detach_t detach)
++{
++	struct pon_link_priv *priv = netdev_priv(dev);
++	struct pon_dev *pdev = priv->pdev;
++
++	if (pdev) {
++		netdev_upper_dev_unlink(pdev->main_netdev, dev);
++		mutex_lock(&pdev->lock);
++		detach(pdev, dev);
++		mutex_unlock(&pdev->lock);
++	}
++
++	unregister_netdevice_queue(dev, head);
++}
++
++/**
++ * pon_link_netdevs_unregister() - drop every PON link of one kind of a device
++ * @pdev:	PON device structure
++ * @netdevs:	the network devices of the kind, by GEM port id or ifindex
++ * @detach:	unlinks one of them from the instance
++ *
++ * Called on the unregister path without rtnl or the instance lock held. It
++ * takes rtnl, takes every network device of @netdevs off the upper devices
++ * of the data interface, then takes the instance lock, detaches them and
++ * unregisters them all before it drops rtnl. pon_link_dellink() runs under
++ * rtnl too, so each device is detached and unregistered exactly once, by
++ * whichever of the two takes rtnl first.
++ */
++void pon_link_netdevs_unregister(struct pon_dev *pdev, struct xarray *netdevs,
++				 pon_link_detach_t detach)
++{
++	struct net_device *dev;
++	LIST_HEAD(list_kill);
++	unsigned long index;
++
++	rtnl_lock();
++	xa_for_each(netdevs, index, dev)
++		netdev_upper_dev_unlink(pdev->main_netdev, dev);
++
++	mutex_lock(&pdev->lock);
++	xa_for_each(netdevs, index, dev) {
++		detach(pdev, dev);
++		unregister_netdevice_queue(dev, &list_kill);
++	}
++	mutex_unlock(&pdev->lock);
++
++	unregister_netdevice_many(&list_kill);
++	rtnl_unlock();
++}
+--- /dev/null
++++ b/net/pon/pon_mapper.c
+@@ -0,0 +1,385 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <net/rtnetlink.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++struct pon_mapper_priv {
++	struct pon_link_priv link;
++	struct pon_map_table table;
++};
++
++/**
++ * pon_map_pbit() - the P-bit an 802.1p mapper selects a frame by
++ * @skb:	the frame, data at the Ethernet header
++ *
++ * The priority of the outer VLAN tag, from the skb metadata while the stack
++ * has not pushed it yet. An untagged frame takes its skb priority modulo 8.
++ *
++ * Return: the P-bit, 0 to 7.
++ */
++static u8 pon_map_pbit(const struct sk_buff *skb)
++{
++	const struct vlan_ethhdr *veth;
++	struct vlan_ethhdr buf;
++
++	if (skb_vlan_tag_present(skb))
++		return skb_vlan_tag_get_prio(skb);
++
++	veth = skb_header_pointer(skb, 0, sizeof(*veth), &buf);
++	if (veth && eth_type_vlan(veth->h_vlan_proto))
++		return (ntohs(veth->h_vlan_TCI) & VLAN_PRIO_MASK) >>
++		       VLAN_PRIO_SHIFT;
++
++	return skb->priority % PON_MAP_PBITS;
++}
++
++/**
++ * pon_map_table_gem() - the GEM port an 802.1p mapper sends a frame on
++ * @table:	the mapper
++ * @skb:	the frame, data at the Ethernet header
++ *
++ * Context: The transmit path, without the instance lock.
++ * Return: the GEM port id, or 0 when no rule maps the P-bit of the frame.
++ */
++u16 pon_map_table_gem(const struct pon_map_table *table,
++		      const struct sk_buff *skb)
++{
++	return READ_ONCE(table->gem[pon_map_pbit(skb)]);
++}
++
++/**
++ * pon_dev_map_gem() - the GEM port the data interface sends a frame on
++ * @pdev:	PON device structure
++ * @skb:	the frame, data at the Ethernet header
++ * @gem_id:	filled in with the GEM port id on success
++ *
++ * The data interface is the 802.1p mapper that rules without an ifindex
++ * belong to (ITU-T G.988 clause 9.3.10). A PON MAC driver calls this from
++ * the transmit path of the data interface, which it owns, to learn the GEM
++ * port of a frame.
++ *
++ * Context: The transmit path, without the instance lock.
++ * Return: 0, or -ENOENT when no rule maps the P-bit of the frame.
++ */
++int pon_dev_map_gem(struct pon_dev *pdev, const struct sk_buff *skb,
++		    u16 *gem_id)
++{
++	u16 gem = pon_map_table_gem(&pdev->map, skb);
++
++	if (!gem)
++		return -ENOENT;
++
++	*gem_id = gem;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(pon_dev_map_gem);
++
++/**
++ * pon_map_gem_claim() - give a GEM port to the mapper of a new rule
++ * @pdev:	PON device structure
++ * @cfg:	the new rule, its mapper exists
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Downstream traffic on a GEM port goes to the root of its mapper (ITU-T
++ * G.988 clause 9.3.10). A frame goes to one device, so a GEM port belongs to
++ * one mapper. pon_dev_rx() finds a gem-mapper network device through this.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -EBUSY when a rule of another mapper names the GEM port, or
++ * -ENOMEM.
++ */
++int pon_map_gem_claim(struct pon_dev *pdev, const struct pon_gem_map_cfg *cfg,
++		      struct netlink_ext_ack *extack)
++{
++	struct pon_gem_map *map;
++	struct net_device *dev;
++
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(map, &pdev->gem_maps, list) {
++		if (map->cfg.gem_id != cfg->gem_id ||
++		    map->cfg.ifindex == cfg->ifindex)
++			continue;
++		NL_SET_ERR_MSG(extack,
++			       "another mapper holds a rule for this GEM port");
++		return -EBUSY;
++	}
++
++	if (!cfg->ifindex)
++		return 0;
++
++	dev = xa_load(&pdev->mapper_netdevs, cfg->ifindex);
++
++	return xa_err(xa_store(&pdev->gem_mappers, cfg->gem_id, dev,
++			       GFP_KERNEL));
++}
++
++/**
++ * pon_map_gem_release() - take a GEM port from its mapper
++ * @pdev:	PON device structure
++ * @gem_id:	the GEM port of a rule that left @pdev->gem_maps
++ *
++ * Does nothing while another rule names the GEM port.
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_map_gem_release(struct pon_dev *pdev, u16 gem_id)
++{
++	struct pon_gem_map *map;
++
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(map, &pdev->gem_maps, list)
++		if (map->cfg.gem_id == gem_id)
++			return;
++
++	xa_erase(&pdev->gem_mappers, gem_id);
++}
++
++/**
++ * pon_mapper_xmit() - send one frame of a gem-mapper interface
++ * @skb:	the frame
++ * @dev:	the gem-mapper network device
++ *
++ * Implements ndo_start_xmit. The mapper of the interface picks the GEM
++ * port. A frame that no rule maps is dropped and counted.
++ *
++ * Return: NETDEV_TX_OK, always.
++ */
++static netdev_tx_t pon_mapper_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	struct pon_mapper_priv *priv = netdev_priv(dev);
++
++	return pon_link_xmit(dev, pon_map_table_gem(&priv->table, skb), skb);
++}
++
++static const struct net_device_ops pon_mapper_netdev_ops = {
++	.ndo_start_xmit		= pon_mapper_xmit,
++	.ndo_change_mtu		= pon_link_change_mtu,
++	.ndo_set_mac_address	= eth_mac_addr,
++	.ndo_validate_addr	= eth_validate_addr,
++	.ndo_get_iflink		= pon_link_get_iflink,
++};
++
++/**
++ * pon_map_table_get() - the 802.1p mapper a rule names
++ * @pdev:	PON device structure
++ * @ifindex:	the gem-mapper network device, 0 for the data interface
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: the mapper, or NULL when @pdev has no gem-mapper network device
++ * with @ifindex.
++ */
++struct pon_map_table *pon_map_table_get(struct pon_dev *pdev, int ifindex)
++{
++	struct pon_mapper_priv *priv;
++	struct net_device *dev;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (!ifindex)
++		return &pdev->map;
++
++	dev = xa_load(&pdev->mapper_netdevs, ifindex);
++	if (!dev)
++		return NULL;
++
++	priv = netdev_priv(dev);
++
++	return &priv->table;
++}
++
++/**
++ * pon_mapper_dev_setup() - initialize a new gem-mapper network device
++ * @dev:	the gem-mapper network device
++ *
++ * Implements the setup op of the "gem-mapper" rtnl_link_ops.
++ */
++static void pon_mapper_dev_setup(struct net_device *dev)
++{
++	pon_link_dev_setup(dev, &pon_mapper_netdev_ops);
++}
++
++/**
++ * pon_mapper_link_check() - check the request for a new gem-mapper interface
++ * @pdev:	PON device structure
++ * @dev:	the new gem-mapper network device, not registered yet
++ * @lower:	the lower device the request named
++ * @data:	the attributes of the "gem-mapper" link kind, none
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * The pon_link_check_t of the "gem-mapper" rtnl_link_ops.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: what pon_link_lower_check() answers.
++ */
++static int pon_mapper_link_check(struct pon_dev *pdev, struct net_device *dev,
++				 const struct net_device *lower,
++				 struct nlattr **data,
++				 struct netlink_ext_ack *extack)
++{
++	return pon_link_lower_check(pdev, dev, lower, extack);
++}
++
++/**
++ * pon_mapper_link_attach() - attach a registered gem-mapper interface
++ * @pdev:	PON device structure
++ * @dev:	the gem-mapper network device, registered
++ * @lower:	the lower device the request named
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * The pon_link_attach_t of the "gem-mapper" rtnl_link_ops. Checks the lower
++ * device again, because the instance lock was dropped while @dev was
++ * registered. Then it lets the rule lookups find @dev. The interface starts
++ * with no rules: gem-map-new with its ifindex fills its mapper.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0, or a negative errno from pon_link_lower_check() or the xarray.
++ */
++static int pon_mapper_link_attach(struct pon_dev *pdev, struct net_device *dev,
++				  const struct net_device *lower,
++				  struct netlink_ext_ack *extack)
++{
++	struct pon_mapper_priv *priv = netdev_priv(dev);
++	int err;
++
++	lockdep_assert_held(&pdev->lock);
++
++	err = pon_link_lower_check(pdev, dev, lower, extack);
++	if (err)
++		return err;
++
++	err = xa_err(xa_store(&pdev->mapper_netdevs, dev->ifindex, dev,
++			      GFP_KERNEL));
++	if (err)
++		return err;
++
++	priv->link.pdev = pdev;
++	rcu_assign_pointer(dev->pon_dev, pdev);
++	pon_dev_carrier_update(pdev);
++
++	return 0;
++}
++
++/**
++ * pon_mapper_newlink() - create a gem-mapper interface
++ * @dev:	the new gem-mapper network device
++ * @params:	the attributes of the request
++ * @extack:	netlink extended ack for the reason of a refusal
++ *
++ * Implements the newlink op of the "gem-mapper" rtnl_link_ops. The request
++ * names the PON data interface as its link.
++ *
++ * Context: Called with rtnl held.
++ * Return: what pon_link_newlink() answers.
++ */
++static int pon_mapper_newlink(struct net_device *dev,
++			      struct rtnl_newlink_params *params,
++			      struct netlink_ext_ack *extack)
++{
++	return pon_link_newlink(dev, params, extack, pon_mapper_link_check,
++				pon_mapper_link_attach);
++}
++
++/**
++ * pon_mapper_link_detach() - detach a gem-mapper interface from its device
++ * @pdev:	PON device structure
++ * @dev:	the gem-mapper network device
++ *
++ * Drops the rules of the mapper. Stops the rule lookups from finding
++ * @dev. Does nothing for an interface that is detached already. A device
++ * that leaves sends no notification per rule: its dev-del-ntf implies
++ * them.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ */
++static void pon_mapper_link_detach(struct pon_dev *pdev, struct net_device *dev)
++{
++	struct pon_gem_map *map, *map_next;
++	bool dropped = false;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (xa_load(&pdev->mapper_netdevs, dev->ifindex) != dev)
++		return;
++
++	list_for_each_entry_safe(map, map_next, &pdev->gem_maps, list) {
++		if (map->cfg.ifindex != dev->ifindex)
++			continue;
++		if (!pdev->going_away)
++			pon_nl_notify_gem_map(pdev, map,
++					      PON_CMD_GEM_MAP_DEL_NTF);
++		list_del(&map->list);
++		xa_erase(&pdev->gem_mappers, map->cfg.gem_id);
++		kfree(map);
++		dropped = true;
++	}
++	if (dropped)
++		pon_nl_obj_gen_inc();
++
++	rcu_assign_pointer(dev->pon_dev, NULL);
++	xa_erase(&pdev->mapper_netdevs, dev->ifindex);
++}
++
++/**
++ * pon_mapper_dellink() - delete a gem-mapper interface
++ * @dev:	the gem-mapper network device
++ * @head:	the list to queue @dev on for unregistration
++ *
++ * Implements the dellink op of the "gem-mapper" rtnl_link_ops.
++ *
++ * Context: Called with rtnl held.
++ */
++static void pon_mapper_dellink(struct net_device *dev, struct list_head *head)
++{
++	pon_link_dellink(dev, head, pon_mapper_link_detach);
++}
++
++static struct rtnl_link_ops pon_mapper_link_ops = {
++	.kind		= PON_MAPPER_KIND,
++	.priv_size	= sizeof(struct pon_mapper_priv),
++	.setup		= pon_mapper_dev_setup,
++	.validate	= pon_link_validate,
++	.newlink	= pon_mapper_newlink,
++	.dellink	= pon_mapper_dellink,
++};
++MODULE_ALIAS_RTNL_LINK(PON_MAPPER_KIND);
++
++/**
++ * pon_mapper_netdevs_unregister() - drop every gem-mapper interface of a device
++ * @pdev:	PON device structure
++ *
++ * Called on the unregister path without rtnl or the instance lock held, see
++ * pon_link_netdevs_unregister().
++ */
++void pon_mapper_netdevs_unregister(struct pon_dev *pdev)
++{
++	pon_link_netdevs_unregister(pdev, &pdev->mapper_netdevs,
++				    pon_mapper_link_detach);
++}
++
++/**
++ * pon_mapper_link_register() - register the "gem-mapper" link type
++ *
++ * Return: 0, or the negative errno of rtnl_link_register().
++ */
++int pon_mapper_link_register(void)
++{
++	return rtnl_link_register(&pon_mapper_link_ops);
++}
++
++/**
++ * pon_mapper_link_unregister() - unregister the "gem-mapper" link type
++ */
++void pon_mapper_link_unregister(void)
++{
++	rtnl_link_unregister(&pon_mapper_link_ops);
++}

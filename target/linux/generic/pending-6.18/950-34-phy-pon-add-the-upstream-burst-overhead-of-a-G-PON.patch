@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 17:06:53 +0100
+Subject: [PATCH] phy: pon: add the upstream burst overhead of a G-PON
+
+The PON configuration options describe the upstream burst as a burst
+profile of ITU-T G.9807.1: a preamble pattern that repeats and a
+delimiter, both in bytes. A G-PON OLT describes it another way. The
+Upstream_Overhead message of ITU-T G.984.3 clause 9.2.3.1 counts guard
+bits, type 1 preamble bits and type 2 preamble bits, names the pattern
+of the type 3 preamble and gives a delimiter of three bytes. The
+optional Extended_Burst_Length message of clause 9.2.3.20 gives the
+type 3 preamble one length for the states O3 and O4 and another from
+O5 on. A burst profile has no member for a bit count and holds one
+repeat count only.
+
+Add struct phy_pon_gpon_overhead for these values. The flag extended
+says that the OLT set the two lengths. Without it the type 3 preamble
+fills what is left of the burst mode overhead time of the line rate.
+
+The PHY has to know which of the two lengths applies. It also has to
+know that it holds no valid overhead while the ONU is in O2. Add enum
+phy_pon_gpon_burst with the values off, pre-ranged and ranged.
+
+The equalization delay of the Ranging_Time message is a number of
+bits. A MAC that counts the delay in bytes leaves the three low bits
+to its PHY. Add gpon_bit_delay for them.
+
+Each of the three has a set_ flag of its own, as the other members have.
+Each has a helper in <net/pon/phy.h> that sets one flag per call.
+
+A provider that runs no G-PON ignores the new flags. No provider in
+the tree reads them yet.
+
+An alternative was to carry the bit counts in struct
+phy_pon_burst_profile. That would give the members of that structure
+two meanings that depend on the mode, so the G-PON values get members
+of their own.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/linux/phy/phy-pon.h | 63 +++++++++++++++++++++++++++++++++++++
+ include/net/pon/phy.h       | 60 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 123 insertions(+)
+
+--- a/include/linux/phy/phy-pon.h
++++ b/include/linux/phy/phy-pon.h
+@@ -16,6 +16,8 @@
+  */
+ 
+ #define PHY_PON_BURST_PATTERN_LEN	8
++#define PHY_PON_GPON_DELIMITER_LEN	3
++#define PHY_PON_GPON_BIT_DELAY_MAX	7
+ 
+ /**
+  * enum phy_pon_fec - downstream FEC decoding
+@@ -55,16 +57,71 @@ struct phy_pon_burst_profile {
+ 	u8 preamble[PHY_PON_BURST_PATTERN_LEN];
+ };
+ 
++/**
++ * enum phy_pon_gpon_burst - which upstream burst a G-PON PHY builds
++ * @PHY_PON_GPON_BURST_OFF: none. The ONU holds no valid overhead, as in the
++ *			    Standby state O2 of ITU-T G.984.3 clause 10.2.2
++ * @PHY_PON_GPON_BURST_PRERANGED: the burst of the Serial_Number state O3 and
++ *				  the Ranging state O4
++ * @PHY_PON_GPON_BURST_RANGED: the burst of the Operation state O5
++ */
++enum phy_pon_gpon_burst {
++	PHY_PON_GPON_BURST_OFF,
++	PHY_PON_GPON_BURST_PRERANGED,
++	PHY_PON_GPON_BURST_RANGED,
++};
++
++/**
++ * struct phy_pon_gpon_overhead - the upstream burst overhead of a G-PON
++ * @guard_bits: the number of guard bits
++ * @type1_bits: the number of type 1 preamble bits, which are all ones
++ * @type2_bits: the number of type 2 preamble bits, which are all zeroes
++ * @type3_pattern: the pattern that every byte of the type 3 preamble repeats
++ * @type3_preranged: the number of type 3 preamble bytes of a burst sent with
++ *		     PHY_PON_GPON_BURST_PRERANGED, valid with @extended
++ * @type3_ranged: the number of type 3 preamble bytes of a burst sent with
++ *		  PHY_PON_GPON_BURST_RANGED, valid with @extended
++ * @delimiter: the delimiter, which ends the overhead
++ * @extended: the OLT set the length of the type 3 preamble. Without it the
++ *	      type 3 preamble fills what the other fields leave of the burst
++ *	      mode overhead time of the line rate
++ *
++ * The first five members are those of the Upstream_Overhead message of
++ * ITU-T G.984.3 clause 9.2.3.1. The two lengths of the type 3 preamble are
++ * those of the Extended_Burst_Length message of clause 9.2.3.20, which an
++ * OLT may leave out. A provider refuses a value its hardware cannot hold
++ * before it changes anything.
++ */
++struct phy_pon_gpon_overhead {
++	u8 guard_bits;
++	u8 type1_bits;
++	u8 type2_bits;
++	u8 type3_pattern;
++	u8 type3_preranged;
++	u8 type3_ranged;
++	u8 delimiter[PHY_PON_GPON_DELIMITER_LEN];
++	u8 extended : 1;
++};
++
+ /**
+  * struct phy_configure_opts_pon - PON configuration set
+  * @burst_profile: the upstream burst profile to take
++ * @gpon_overhead: the upstream burst overhead of a G-PON to take
+  * @ds_fec: how the downstream FEC is decoded
++ * @gpon_burst: which upstream burst a G-PON PHY builds from @gpon_overhead
++ * @gpon_bit_delay: the part of the equalization delay of the Ranging_Time
++ *		    message of ITU-T G.984.3 clause 9.2.3.4 below one byte, 0 to
++ *		    PHY_PON_GPON_BIT_DELAY_MAX bit times, for a PHY that applies
++ *		    it because its MAC counts the delay in bytes
+  * @tx_enable: the transmitter is on
+  * @rx_enable: the receiver is on
+  * @set_burst_profile: apply @burst_profile
+  * @set_ds_fec: apply @ds_fec
+  * @set_tx_enable: apply @tx_enable
+  * @set_rx_enable: apply @rx_enable
++ * @set_gpon_overhead: apply @gpon_overhead
++ * @set_gpon_burst: apply @gpon_burst
++ * @set_gpon_bit_delay: apply @gpon_bit_delay
+  *
+  * This structure is used to represent the configuration state of a PON
+  * phy. Only the members whose set_ flag is 1 are applied. A member that
+@@ -75,13 +132,19 @@ struct phy_pon_burst_profile {
+  */
+ struct phy_configure_opts_pon {
+ 	struct phy_pon_burst_profile burst_profile;
++	struct phy_pon_gpon_overhead gpon_overhead;
+ 	enum phy_pon_fec ds_fec;
++	enum phy_pon_gpon_burst gpon_burst;
++	u8 gpon_bit_delay;
+ 	u8 tx_enable : 1;
+ 	u8 rx_enable : 1;
+ 	u8 set_burst_profile : 1;
+ 	u8 set_ds_fec : 1;
+ 	u8 set_tx_enable : 1;
+ 	u8 set_rx_enable : 1;
++	u8 set_gpon_overhead : 1;
++	u8 set_gpon_burst : 1;
++	u8 set_gpon_bit_delay : 1;
+ };
+ 
+ #endif /* __PHY_PON_H_ */
+--- a/include/net/pon/phy.h
++++ b/include/net/pon/phy.h
+@@ -98,4 +98,64 @@ static inline int pon_phy_ds_fec_set(struct phy *phy, enum phy_pon_fec mode)
+ 	return phy_configure(phy, &opts);
+ }
+ 
++/**
++ * pon_phy_gpon_overhead_set() - program the upstream burst overhead of a G-PON
++ * @phy: the generic PHY
++ * @overhead: the overhead the OLT assigned
++ *
++ * Return: 0, or a negative errno.
++ */
++static inline int
++pon_phy_gpon_overhead_set(struct phy *phy,
++			  const struct phy_pon_gpon_overhead *overhead)
++{
++	union phy_configure_opts opts = {
++		.pon = {
++			.gpon_overhead = *overhead,
++			.set_gpon_overhead = 1,
++		},
++	};
++
++	return phy_configure(phy, &opts);
++}
++
++/**
++ * pon_phy_gpon_burst_set() - select the upstream burst of a G-PON
++ * @phy: the generic PHY
++ * @burst: enum phy_pon_gpon_burst
++ *
++ * Return: 0, or a negative errno.
++ */
++static inline int pon_phy_gpon_burst_set(struct phy *phy,
++					 enum phy_pon_gpon_burst burst)
++{
++	union phy_configure_opts opts = {
++		.pon = {
++			.gpon_burst = burst,
++			.set_gpon_burst = 1,
++		},
++	};
++
++	return phy_configure(phy, &opts);
++}
++
++/**
++ * pon_phy_gpon_bit_delay_set() - set the bit part of the equalization delay
++ * @phy: the generic PHY
++ * @bits: the delay in bit times, 0 to PHY_PON_GPON_BIT_DELAY_MAX
++ *
++ * Return: 0, or a negative errno.
++ */
++static inline int pon_phy_gpon_bit_delay_set(struct phy *phy, u8 bits)
++{
++	union phy_configure_opts opts = {
++		.pon = {
++			.gpon_bit_delay = bits,
++			.set_gpon_bit_delay = 1,
++		},
++	};
++
++	return phy_configure(phy, &opts);
++}
++
+ #endif /* __NET_PON_PHY_H */

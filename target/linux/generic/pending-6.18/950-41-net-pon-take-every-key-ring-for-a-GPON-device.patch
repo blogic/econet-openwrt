@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:24 +0100
+Subject: [PATCH] net: pon: take every key ring for a GPON device
+
+An OMCI stack passes the encryption key ring of the GEM port network CTP
+to gem-new. The core refuses the broadcast key ring when the driver has
+no bcast_key_set callback. That is right for XGS-PON, where the GEM port
+would not decrypt a frame without the key.
+
+It is wrong for G-PON. ITU-T G.988 clause 9.2.3 defines the key ring for
+G.987 systems only. In G-PON the OLT turns the encryption of a GEM port
+on and off with the Encrypted_Port-ID message of ITU-T G.984.3 clause
+9.2.3.8 and no broadcast key exists. An OLT that writes the broadcast
+key ring to a G-PON ONU all the same loses the GEM port, while each
+other key ring is accepted and has no effect.
+
+Accept the broadcast key ring for a device in the GPON mode too. The
+core stores the key ring and reports it back as before.
+
+Say in the documentation that the key ring has no effect in the GPON
+mode and what decides there. Correct the description of the key ring in
+struct pon_gem_cfg, which said that a driver never sees the broadcast
+key ring.
+
+bcast-key-set answers -EOPNOTSUPP in the GPON mode, as for a driver
+without the callback. ITU-T G.988 clause 9.13.11 defines broadcast keys
+for G.987 systems only, so a driver of a MAC that runs both modes does
+not get the call.
+
+The Encrypted_Port-ID message marks a Port-ID, not a GEM port object of
+the host. The mark lasts until the activation ends, also while no GEM
+port has the Port-ID. So a GEM port that is created again has the state
+the OLT last gave its Port-ID. pon.rst and the key ring text of the
+specification say so.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  9 ++++++--
+ Documentation/networking/pon.rst     | 19 +++++++++++------
+ include/net/pon/types.h              | 14 +++++++------
+ include/uapi/linux/pon.h             |  6 +++++-
+ net/pon/pon_nl.c                     | 15 +++++++++++---
+ net/pon/tests/nl.c                   | 31 ++++++++++++++++++++++++++++
+ 6 files changed, 76 insertions(+), 18 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -104,7 +104,11 @@ definitions:
+     doc: |
+       Whether a GEM port is encrypted and with which keys, as the
+       encryption key ring attribute of the GEM port network CTP managed
+-      entity of ITU-T G.988 clause 9.2.3 defines it.
++      entity of ITU-T G.988 clause 9.2.3 defines it. G.988 defines it for
++      G.987 systems only. For a device in the gpon mode it has no effect:
++      the Encrypted_Port-ID message of ITU-T G.984.3 (clause 9.2.3.8) turns
++      the encryption of a Port-ID on and off. That state lasts until the
++      activation ends, also while no GEM port has the Port-ID.
+     entries:
+       -
+         name: none
+@@ -355,7 +359,8 @@ attribute-sets:
+         doc: |
+           Encryption key ring of the GEM port. Absent means none. The
+           kernel refuses broadcast when the driver takes no broadcast key
+-          (bcast-key-set).
++          (bcast-key-set). A device in the gpon mode takes every value and
++          reports it back, but does not act on it.
+         type: u32
+         enum: gem-key-ring
+       -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -594,9 +594,15 @@ link starts in O7 with the transmitter off and the ONU listens for the OLT to
+ enable it.
+ 
+ ``gem-new`` selects the key ring of each GEM port, as G.988 clause 9.2.3
+-defines it. The key ring alone decides whether a GEM port is encrypted and in
+-which direction. The unicast keys are derived and rotated below and never
+-cross this interface.
++defines it. In XGS-PON the key ring alone decides whether a GEM port is
++encrypted and in which direction. G.988 does not define the key ring for G-PON.
++There the OLT turns the encryption of a Port-ID on and off with the
++Encrypted_Port-ID message of G.984.3 clause 9.2.3.8. The state belongs to the
++Port-ID and lasts until the activation ends, so a GEM port that is deleted and
++created again has the state the OLT last gave its Port-ID. An OLT may write
++the attribute all the same, so a device in the GPON mode takes every key ring,
++reports it back and does not act on it. The unicast keys are derived and
++rotated below and never cross this interface.
+ 
+ Two keys come from the management plane, because the OLT sends them over the
+ OMCI. They cross the interface only towards the kernel. ``msk-set`` hands
+@@ -612,9 +618,10 @@ C.15.5.4), or clears the index. G-PON has no broadcast key: G.988 clause
+ 9.13.11 defines them for G.987 systems only. Both are write only: no reply,
+ notification or dump carries a key. Both are refused with ``-ENETDOWN``
+ outside O5, except the clear. Both answer ``-EOPNOTSUPP`` when the driver does
+-not take the key. A driver without the
+-``bcast_key_set`` operation keeps the broadcast key ring refused at
+-``gem-new``.
++not take the key. A driver without the ``bcast_key_set`` operation keeps the
++broadcast key ring refused at ``gem-new``, except in the GPON mode. In that
++mode the core answers ``bcast-key-set`` with ``-EOPNOTSUPP`` itself and does
++not call the driver.
+ 
+ Internals
+ =========
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -115,7 +115,9 @@ struct pon_tcont_cfg {
+  * @alloc_id: alloc-id of that T-CONT, resolved by the core, 0 when
+  *	@tcont_valid is false
+  * @key_ring: encryption key ring, enum pon_gem_key_ring (ITU-T G.988
+- *	clause 9.2.3), never broadcast
++ *	clause 9.2.3), broadcast only with the bcast_key_set callback. In the
++ *	GPON mode it can hold any value and has no effect: the
++ *	Encrypted_Port-ID message (ITU-T G.984.3 clause 9.2.3.8) decides
+  * @queue: transmit queue within the T-CONT, which the OMCI priority queue the
+  *	GEM port points at selects. A forwarding engine sending these frames
+  *	without the host uses the same one
+@@ -879,11 +881,11 @@ struct pon_dev_ops {
+ 	 *		   PON_KEY_LEN bytes encrypted with the KEK (ITU-T
+ 	 *		   G.9807.1 clause C.15.5.4), or clear the index when
+ 	 *		   @key is NULL. Optional. Without it the broadcast key
+-	 *		   ring is refused at gem-new. A key is installed in O5
+-	 *		   only. The core keeps no copy of the key. A driver
+-	 *		   of a GPON only MAC leaves it NULL: broadcast keys
+-	 *		   are for G.987 systems (ITU-T G.988 clause 9.13.11).
+-	 *		   Instance lock held.
++	 *		   ring is refused at gem-new, except in the GPON mode.
++	 *		   A key is installed in O5 only. The core keeps no
++	 *		   copy of the key. A driver of a GPON only MAC leaves
++	 *		   it NULL: broadcast keys are for G.987 systems (ITU-T
++	 *		   G.988 clause 9.13.11). Instance lock held.
+ 	 */
+ 	int (*bcast_key_set)(struct pon_dev *pdev, u8 index, const u8 *key,
+ 			     struct netlink_ext_ack *extack);
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -91,7 +91,11 @@ enum pon_gem_dir {
+ /**
+  * enum pon_gem_key_ring - Whether a GEM port is encrypted and with which keys,
+  *   as the encryption key ring attribute of the GEM port network CTP managed
+- *   entity of ITU-T G.988 clause 9.2.3 defines it.
++ *   entity of ITU-T G.988 clause 9.2.3 defines it. G.988 defines it for G.987
++ *   systems only. For a device in the gpon mode it has no effect: the
++ *   Encrypted_Port-ID message of ITU-T G.984.3 (clause 9.2.3.8) turns the
++ *   encryption of a Port-ID on and off. That state lasts until the activation
++ *   ends, also while no GEM port has the Port-ID.
+  * @PON_GEM_KEY_RING_NONE: No encryption. Upstream is sent with key index 0.
+  * @PON_GEM_KEY_RING_UNICAST: Unicast encryption in both directions, with the
+  *   keys the ONU generates.
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -1464,6 +1464,9 @@ static int pon_nl_gem_id_check(const struct pon_dev *pdev,
+  * 9.2.3. The GEM port ID must lie in the range of the mode of the device,
+  * which pon_nl_gem_id_check() tests. The broadcast key ring of clause 9.2.3
+  * is refused when the driver takes no broadcast key (the bcast_key_set op).
++ * A GPON device takes every key ring and applies none: the key ring is
++ * defined for G.987 systems only and the Encrypted_Port-ID message of ITU-T
++ * G.984.3 clause 9.2.3.8 turns the encryption of a GEM port on and off.
+  * A GEM port with an upstream half names its T-CONT and takes the alloc-id of
+  * it. A downstream GEM port names none. A request for a GEM port that exists
+  * with the same attributes succeeds and changes nothing.
+@@ -1508,7 +1511,8 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 	}
+ 	cfg.key_ring = nla_get_u32_default(info->attrs[PON_A_GEM_KEY_RING],
+ 					   PON_GEM_KEY_RING_NONE);
+-	if (cfg.key_ring == PON_GEM_KEY_RING_BROADCAST &&
++	if (pdev->mode != PON_MODE_GPON &&
++	    cfg.key_ring == PON_GEM_KEY_RING_BROADCAST &&
+ 	    !pdev->ops->bcast_key_set) {
+ 		NL_SET_ERR_MSG_ATTR(info->extack,
+ 				    info->attrs[PON_A_GEM_KEY_RING],
+@@ -2623,8 +2627,8 @@ int pon_nl_msk_set_doit(struct sk_buff *skb, struct genl_info *info)
+  * notification carries it.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+- * Return: 0, -EINVAL without the key index, -EOPNOTSUPP without the op,
+- * -ENETDOWN for a key outside O5, or the error of the op.
++ * Return: 0, -EINVAL without the key index, -EOPNOTSUPP in the GPON mode or
++ * without the op, -ENETDOWN for a key outside O5, or the error of the op.
+  */
+ int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info)
+ {
+@@ -2636,6 +2640,11 @@ int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info)
+ 
+ 	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_BCAST_KEY_INDEX))
+ 		return -EINVAL;
++	if (pdev->mode == PON_MODE_GPON) {
++		NL_SET_ERR_MSG(info->extack,
++			       "a GPON device has no broadcast key");
++		return -EOPNOTSUPP;
++	}
+ 	if (!pdev->ops->bcast_key_set)
+ 		return -EOPNOTSUPP;
+ 	index = nla_get_u32(info->attrs[PON_A_DEV_BCAST_KEY_INDEX]);
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -3830,6 +3830,35 @@ static void pon_nl_gpon_gem_new_id_range_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 3);
+ }
+ 
++static void pon_nl_gpon_gem_new_key_ring_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_dev_ops *ops = pon_test_ops_copy(test, &pon_test_ops_full);
++
++	ops->bcast_key_set = NULL;
++	pon_test_ops_set(ctx, ops);
++	KUNIT_EXPECT_EQ(test, t_gem_new_full(ctx, T_GEM_ID,
++					     PON_GEM_DIR_DOWNSTREAM, T_UNSET,
++					     PON_GEM_KEY_RING_BROADCAST), 0);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 1);
++	KUNIT_EXPECT_EQ(test, t_gem_cfg(ctx, T_GEM_ID).key_ring,
++			PON_GEM_KEY_RING_BROADCAST);
++}
++
++static void pon_nl_gpon_bcast_key_set_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_bcast_key_set(ctx, 1, 0x11), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_bcast_key_set(ctx, 1, -1), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, ctx->bcast_sets, 0);
++
++	KUNIT_ASSERT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_XGS_PON,
++						    T_GPON_PASSWORD), 0);
++	KUNIT_EXPECT_EQ(test, t_bcast_key_set(ctx, 1, -1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->bcast_sets, 1);
++}
++
+ static void pon_nl_gpon_gem_map_id_range_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4047,6 +4076,8 @@ static struct kunit_case pon_nl_gpon_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_gpon_tcont_set_alloc_id_table_5_2_test),
+ 	KUNIT_CASE(pon_nl_gpon_tcont_set_alloc_taken_test),
+ 	KUNIT_CASE(pon_nl_gpon_gem_new_id_range_test),
++	KUNIT_CASE(pon_nl_gpon_gem_new_key_ring_test),
++	KUNIT_CASE(pon_nl_gpon_bcast_key_set_test),
+ 	KUNIT_CASE(pon_nl_gpon_gem_map_id_range_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_pad_test),

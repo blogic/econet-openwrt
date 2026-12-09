@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 5 Nov 2026 14:26:43 +0100
+Subject: [PATCH] dt-bindings: net: ethernet-controller: add pon-handle
+
+An Ethernet port that carries the frames of a PON MAC is the conduit of
+that PON device. The net/pon core reads the pon-handle property of the
+port to pair the two, so the property is generic to every Ethernet
+controller rather than to one vendor's. The node it names is the PON
+MAC. The binding of that node comes with the driver of the MAC.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ .../devicetree/bindings/net/ethernet-controller.yaml       | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+--- a/Documentation/devicetree/bindings/net/ethernet-controller.yaml
++++ b/Documentation/devicetree/bindings/net/ethernet-controller.yaml
+@@ -106,6 +106,13 @@ properties:
+     $ref: "#/properties/phy-handle"
+     deprecated: true
+ 
++  pon-handle:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Specifies a reference to a node representing a PON MAC whose frames
++      this port carries, which makes the port the conduit of that PON
++      device.
++
+   ptp-timer:
+     $ref: /schemas/types.yaml#/definitions/phandle
+     description:

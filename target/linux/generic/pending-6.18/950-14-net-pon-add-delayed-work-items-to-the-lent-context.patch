@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 1 Oct 2026 10:38:33 +0200
+Subject: [PATCH] net: pon: add delayed work items to the lent context
+
+Add struct pon_delayed_work: a pon_work with a timer that queues it in
+the instance's context when it fires. pon_delayed_work_init() sets up
+the timer and the item. pon_delayed_work_queue() arms the timer for a
+delay in jiffies or queues the item at once for a delay of 0.
+pon_delayed_work_cancel() stops the timer and takes the item off the
+list. pon_delayed_work_shutdown() ends the item for good.
+
+The timer callback does nothing but queue, so the handler runs in the
+instance's context with the instance lock held and never in softirq
+context. Add pon_work_cancel() with it: it takes a queued item off the
+list under the work lock, which the delayed cancel needs. Called from
+the handler of the item itself it does nothing, because the worker
+already took the item off the list.
+
+The core has no user of its own. A PON MAC driver needs the items
+because it runs the activation state machine with the timers of ITU-T
+G.9807.1: the activation timers of Table C.12.2 and the key exchange
+timers of clause C.15.5.3.3. Their handlers must run in the lent
+context, so that they never interleave with a netlink transaction. A
+state transition stops its own timers from inside the handler that the
+same lock protects, so pon_delayed_work_cancel() is called with the
+instance lock held. cancel_delayed_work_sync() would deadlock there,
+because the handler it waits for needs the same lock. When the driver
+tears down, after pon_dev_unregister() or before the instance exists,
+it ends each delayed item with pon_delayed_work_shutdown(), which takes
+no lock and needs no instance. The timer cannot be armed again
+afterwards.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  10 +++
+ include/net/pon/functions.h      |  23 +++++++
+ include/net/pon/types.h          |  16 +++++
+ net/pon/pon_main.c               |   2 +
+ net/pon/pon_work.c               | 113 +++++++++++++++++++++++++++++++
+ 5 files changed, 164 insertions(+)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -170,6 +170,16 @@ handler runs with the instance lock held, so it may sleep. One worker drains
+ the list one item at a time, so the ordering a driver sees is the order it
+ queued in.
+ 
++A driver arms its activation timers as ``pon_delayed_work``, so their handlers
++run in the same context. ``pon_work_cancel()`` and
++``pon_delayed_work_cancel()`` must be called with the instance lock held,
++which is what a state machine needs: a state transition stops its own timers
++and drops its own queued items from inside the handler the same lock
++protects. ``cancel_delayed_work_sync()`` would deadlock there, because the
++handler it waits for needs the same lock. When the driver tears down, after
++``pon_dev_unregister()`` or before the instance exists, it ends each delayed
++item with ``pon_delayed_work_shutdown()``, which takes no lock.
++
+ The OMCI channel
+ ================
+ 
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -11,6 +11,14 @@
+ #if IS_ENABLED(CONFIG_PON)
+ 
+ void pon_work_queue(struct pon_dev *pdev, struct pon_work *work);
++void pon_work_cancel(struct pon_dev *pdev, struct pon_work *work);
++void pon_delayed_work_timer(struct timer_list *timer);
++void pon_delayed_work_queue(struct pon_dev *pdev,
++			    struct pon_delayed_work *dwork,
++			    unsigned long delay);
++void pon_delayed_work_cancel(struct pon_dev *pdev,
++			     struct pon_delayed_work *dwork);
++void pon_delayed_work_shutdown(struct pon_delayed_work *dwork);
+ 
+ /**
+  * pon_work_init() - prepare a work item
+@@ -25,6 +33,21 @@ static inline void pon_work_init(struct pon_work *work, pon_work_func_t func)
+ 	work->func = func;
+ }
+ 
++/**
++ * pon_delayed_work_init() - prepare a delayed work item
++ * @dwork: the item
++ * @func: the handler that runs once the delay passes
++ *
++ * Sets up the timer and the work item. pon_delayed_work_queue() sets the
++ * instance the item belongs to.
++ */
++static inline void pon_delayed_work_init(struct pon_delayed_work *dwork,
++					 pon_work_func_t func)
++{
++	timer_setup(&dwork->timer, pon_delayed_work_timer, 0);
++	pon_work_init(&dwork->work, func);
++}
++
+ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 			       struct device *parent,
+ 			       const struct pon_dev_ops *ops,
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -10,6 +10,7 @@
+ #include <linux/refcount.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
++#include <linux/timer.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
+ #include <net/pon/ploam.h>
+@@ -36,6 +37,21 @@ struct pon_work {
+ 	pon_work_func_t func;
+ };
+ 
++/**
++ * struct pon_delayed_work - a work item that runs after a delay
++ * @work: the work item
++ * @pdev: the instance it belongs to
++ * @timer: fires and queues @work
++ *
++ * The timer callback only queues, so the handler itself never runs in softirq
++ * context. That is what takes an activation timer off the softirq path.
++ */
++struct pon_delayed_work {
++	struct pon_work work;
++	struct pon_dev *pdev;
++	struct timer_list timer;
++};
++
+ #define PON_SERIAL_LEN		PON_PLOAM_SN_LEN
+ #define PON_REG_ID_LEN		PON_PLOAM_REG_ID_LEN
+ 
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -273,6 +273,8 @@ static void pon_dev_free(struct pon_dev *pdev)
+  * A driver drops the reference pon_dev_create() returned, once, after
+  * pon_dev_unregister() and after it has released everything of its own that
+  * names the device: its interrupts, its timers and the data interface.
++ * A delayed work item it armed through pon_delayed_work_queue() is released
++ * with pon_delayed_work_shutdown().
+  */
+ void pon_dev_put(struct pon_dev *pdev)
+ {
+--- a/net/pon/pon_work.c
++++ b/net/pon/pon_work.c
+@@ -4,6 +4,7 @@
+ #include <kunit/visibility.h>
+ #include <linux/list.h>
+ #include <linux/spinlock.h>
++#include <linux/timer.h>
+ #include <linux/workqueue.h>
+ #include <net/pon.h>
+ 
+@@ -24,6 +25,14 @@
+  * One worker drains the list one item at a time and re-queues itself while
+  * the list is not empty, so the ordering a driver sees is the order it
+  * queued in.
++ *
++ * pon_work_cancel() and pon_delayed_work_cancel() must be called with
++ * pdev->lock held, which is what a state machine needs: a state transition
++ * stops its own timers and drops its own queued items from inside the
++ * handler that the same lock protects.
++ *
++ * pon_delayed_work_shutdown() ends a delayed item for good when the driver
++ * tears down, without the lock and without the instance.
+  */
+ 
+ /**
+@@ -89,6 +98,110 @@ void pon_work_queue(struct pon_dev *pdev, struct pon_work *work)
+ }
+ EXPORT_SYMBOL_GPL(pon_work_queue);
+ 
++/**
++ * pon_work_cancel() - take a work item off the list
++ * @pdev: PON device structure
++ * @work: the item
++ *
++ * Takes @work off the list if it is queued. The worker takes an item off
++ * the list and runs it with @pdev->lock held, so a caller that holds the
++ * lock never sees an item that has been taken but has not run yet. Called
++ * from the handler of @work itself, it does nothing: the worker already
++ * took the item off the list.
++ *
++ * Context: Any context that holds @pdev->lock. Does not sleep.
++ */
++void pon_work_cancel(struct pon_dev *pdev, struct pon_work *work)
++{
++	unsigned long flags;
++
++	lockdep_assert_held(&pdev->lock);
++
++	spin_lock_irqsave(&pdev->work_lock, flags);
++	if (!list_empty(&work->entry))
++		list_del_init(&work->entry);
++	spin_unlock_irqrestore(&pdev->work_lock, flags);
++}
++EXPORT_SYMBOL_GPL(pon_work_cancel);
++
++/**
++ * pon_delayed_work_timer() - queue a delayed item when its timer fires
++ * @timer: the timer
++ *
++ * The timer does nothing but queue, so the handler never runs in softirq
++ * context.
++ */
++void pon_delayed_work_timer(struct timer_list *timer)
++{
++	struct pon_delayed_work *dwork =
++		timer_container_of(dwork, timer, timer);
++
++	pon_work_queue(dwork->pdev, &dwork->work);
++}
++EXPORT_SYMBOL_GPL(pon_delayed_work_timer);
++
++/**
++ * pon_delayed_work_queue() - run a work item after a delay
++ * @pdev: PON device structure
++ * @dwork: the item, initialized with pon_delayed_work_init()
++ * @delay: jiffies to wait, 0 to queue now
++ *
++ * Safe from any context.
++ */
++void pon_delayed_work_queue(struct pon_dev *pdev,
++			    struct pon_delayed_work *dwork,
++			    unsigned long delay)
++{
++	if (!delay) {
++		timer_delete(&dwork->timer);
++		dwork->pdev = pdev;
++		pon_work_queue(pdev, &dwork->work);
++		return;
++	}
++
++	dwork->pdev = pdev;
++	mod_timer(&dwork->timer, jiffies + delay);
++}
++EXPORT_SYMBOL_GPL(pon_delayed_work_queue);
++
++/**
++ * pon_delayed_work_cancel() - stop a delayed work item
++ * @pdev: PON device structure
++ * @dwork: the item
++ *
++ * Stops the timer and takes the item off the list, so neither the timer
++ * nor the queue can bring it back.
++ *
++ * Context: Process context, with @pdev->lock held. Waits for a timer
++ * callback that is running, which takes only the work lock.
++ */
++void pon_delayed_work_cancel(struct pon_dev *pdev,
++			     struct pon_delayed_work *dwork)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	timer_delete_sync(&dwork->timer);
++	pon_work_cancel(pdev, &dwork->work);
++}
++EXPORT_SYMBOL_GPL(pon_delayed_work_cancel);
++
++/**
++ * pon_delayed_work_shutdown() - stop a delayed work item for good
++ * @dwork: the item
++ *
++ * For a driver's teardown, after pon_dev_unregister() or before the
++ * instance exists: it takes no lock and needs no instance. It waits for a
++ * running timer callback and the timer cannot be armed again afterwards.
++ * Release every delayed item this way before the last pon_dev_put().
++ *
++ * Context: Process context. Called without @dwork's instance lock held.
++ */
++void pon_delayed_work_shutdown(struct pon_delayed_work *dwork)
++{
++	timer_shutdown_sync(&dwork->timer);
++}
++EXPORT_SYMBOL_GPL(pon_delayed_work_shutdown);
++
+ /**
+  * pon_work_drain() - drop every queued item
+  * @pdev: PON device structure

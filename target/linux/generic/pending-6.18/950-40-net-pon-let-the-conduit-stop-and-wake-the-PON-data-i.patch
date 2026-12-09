@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:01:10 +0100
+Subject: [PATCH] net: pon: let the conduit stop and wake the PON data
+ interface
+
+The xmit callback of a conduit consumes the frame whatever it returns,
+so the PON data interface cannot answer NETDEV_TX_BUSY. A full ring
+drops the frame in the driver of the conduit. A qdisc on the data
+interface then never holds a frame back and cannot shape.
+
+Add pon_conduit_tx_stop() and pon_conduit_tx_wake(). The core calls
+neither of them. They exist for the driver of a conduit, because only
+that driver knows how full its ring is and it does not know the data
+interface. It calls them with its own network device. They find the
+paired instance under RCU and stop or wake every transmit queue of its
+data interface.
+
+The GEM and gem-mapper network devices have no queue and are left alone.
+An OMCI PDU does not pass through the queues of the data interface, so a
+stop never holds it back. The core wakes the data interface when it
+unpairs a conduit, after the grace period, so that no stop outlives the
+pairing. A conduit that never calls them sees no change.
+
+They stop only the queues that are not stopped yet.
+netif_tx_stop_queue() writes the time of the stop and the network
+watchdog measures from there. The GEM network devices send while the
+ring is short, so the driver of the conduit can ask for a stop with each
+of their frames. A repeated stop would hide a stall of the ring from the
+watchdog.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst | 12 +++++
+ include/net/pon/functions.h      | 10 ++++
+ net/pon/pon_conduit.c            | 72 +++++++++++++++++++++++++
+ net/pon/tests/conduit.c          | 91 ++++++++++++++++++++++++++++++++
+ 4 files changed, 185 insertions(+)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -326,6 +326,18 @@ priority away. The same holds downstream: the driver receives an OMCI PDU on
+ a ring of its own, so that no downstream data load drops it before it reaches
+ the core.
+ 
++The xmit callback of the conduit consumes the frame whatever it returns, so
++the PON data interface cannot answer ``NETDEV_TX_BUSY``. A conduit whose ring
++runs short calls ``pon_conduit_tx_stop()`` and the core stops every transmit
++queue of the data interface, so that its qdisc holds the frames and a shaper
++on it takes effect. The conduit's driver checks its ring again after the call
++and calls ``pon_conduit_tx_wake()`` from its transmit completion once the ring
++has room. The GEM and gem-mapper network devices have no queue and are not
++stopped. The core wakes the data interface when it unpairs the conduit. An
++OMCI PDU does not pass through the queues of the data interface, so a stop
++never holds it back. A conduit that calls neither function drops what its
++ring cannot take.
++
+ The conduit keeps the address of the PON data interface, because the
+ forwarding engine behind it recognizes the ONU's frames by the conduit's own
+ address. The core sets it when the two are paired. When the data interface's
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -76,6 +76,8 @@ void pon_conduit_unregister(struct net_device *conduit);
+ enum pon_rx_result pon_conduit_rx(struct net_device *conduit,
+ 				  struct sk_buff *skb,
+ 				  const struct pon_rx_info *info);
++void pon_conduit_tx_stop(struct net_device *conduit);
++void pon_conduit_tx_wake(struct net_device *conduit);
+ int pon_conduit_xmit(struct pon_dev *pdev, struct sk_buff *skb,
+ 		     const struct pon_tx_info *info);
+ int pon_conduit_addr_set(struct pon_dev *pdev, const u8 *addr);
+@@ -123,6 +125,14 @@ static inline enum pon_rx_result pon_conduit_rx(struct net_device *conduit,
+ 	return PON_RX_UNCLAIMED;
+ }
+ 
++static inline void pon_conduit_tx_stop(struct net_device *conduit)
++{
++}
++
++static inline void pon_conduit_tx_wake(struct net_device *conduit)
++{
++}
++
+ static inline bool netdev_uses_pon(const struct net_device *dev)
+ {
+ 	return false;
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -106,6 +106,7 @@ static void pon_conduit_unpair(struct pon_conduit *entry)
+ 	rcu_assign_pointer(entry->netdev->pon_dev, NULL);
+ 	rcu_assign_pointer(pdev->conduit, NULL);
+ 	synchronize_net();
++	netif_tx_wake_all_queues(pdev->main_netdev);
+ 	netdev_put(entry->netdev, &pdev->conduit_tracker);
+ 	entry->pdev = NULL;
+ }
+@@ -897,3 +898,74 @@ enum pon_rx_result pon_conduit_rx(struct net_device *conduit,
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(pon_conduit_rx);
++
++/**
++ * pon_netdev_tx_stop() - stop every transmit queue of a network device
++ * @dev:	the network device
++ *
++ * A queue that is already stopped stays as it is.
++ *
++ * Context: Any context. Does not sleep.
++ */
++static void pon_netdev_tx_stop(struct net_device *dev)
++{
++	struct netdev_queue *txq;
++	unsigned int i;
++
++	for (i = 0; i < dev->num_tx_queues; i++) {
++		txq = netdev_get_tx_queue(dev, i);
++		if (!netif_tx_queue_stopped(txq))
++			netif_tx_stop_queue(txq);
++	}
++}
++
++/**
++ * pon_conduit_tx_stop() - hold the PON data interface back from a full conduit
++ * @conduit:	the Ethernet device whose transmit ring is short of descriptors
++ *
++ * Stops every transmit queue of the PON data interface of the PON MAC paired
++ * with @conduit, so that its qdisc keeps the frames that the conduit would
++ * drop. The GEM and gem-mapper network devices have no queue and are not
++ * stopped. The conduit's driver checks its ring again after this returns and
++ * calls pon_conduit_tx_wake() once the ring has room. The core wakes the data
++ * interface when it unpairs the conduit, so that no stop outlives the pairing.
++ * Does nothing when no PON MAC owns @conduit.
++ *
++ * Context: Any context, the transmit path of the conduit included. Takes the
++ * RCU read lock. Does not sleep.
++ */
++void pon_conduit_tx_stop(struct net_device *conduit)
++{
++	struct pon_dev *pdev;
++
++	rcu_read_lock();
++	pdev = rcu_dereference(conduit->pon_dev);
++	if (pdev)
++		pon_netdev_tx_stop(pdev->main_netdev);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(pon_conduit_tx_stop);
++
++/**
++ * pon_conduit_tx_wake() - let the PON data interface send to the conduit again
++ * @conduit:	the Ethernet device whose transmit ring has room again
++ *
++ * Wakes every transmit queue of the PON data interface of the PON MAC paired
++ * with @conduit and schedules its qdisc. A queue that is not stopped stays as
++ * it is, so the conduit's driver can call this on each transmit completion.
++ * Does nothing when no PON MAC owns @conduit.
++ *
++ * Context: Any context, the transmit path and the NAPI poll of the conduit
++ * included. Takes the RCU read lock. Does not sleep.
++ */
++void pon_conduit_tx_wake(struct net_device *conduit)
++{
++	struct pon_dev *pdev;
++
++	rcu_read_lock();
++	pdev = rcu_dereference(conduit->pon_dev);
++	if (pdev)
++		netif_tx_wake_all_queues(pdev->main_netdev);
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(pon_conduit_tx_wake);
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -386,6 +386,94 @@ static void pon_xmit_busy_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_xmits, 1);
+ }
+ 
++/**
++ * t_tx_stop() - call pon_conduit_tx_stop() with bottom halves disabled
++ * @conduit:	the conduit
++ */
++static void t_tx_stop(struct net_device *conduit)
++{
++	local_bh_disable();
++	pon_conduit_tx_stop(conduit);
++	local_bh_enable();
++}
++
++/**
++ * t_tx_wake() - call pon_conduit_tx_wake() with bottom halves disabled
++ * @conduit:	the conduit
++ */
++static void t_tx_wake(struct net_device *conduit)
++{
++	local_bh_disable();
++	pon_conduit_tx_wake(conduit);
++	local_bh_enable();
++}
++
++static void pon_tx_flow_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_dev_open(test, ctx->netdev);
++	KUNIT_ASSERT_FALSE(test, netif_queue_stopped(ctx->netdev));
++
++	t_tx_stop(ctx->conduit);
++	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(ctx->netdev));
++	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(ctx->conduit));
++
++	t_tx_wake(ctx->conduit);
++	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(ctx->netdev));
++
++	t_tx_stop(ctx->conduit);
++	pon_conduit_unregister(ctx->conduit);
++	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(ctx->netdev));
++}
++
++static void pon_tx_flow_stop_time_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	unsigned long stopped = jiffies - HZ;
++	struct netdev_queue *txq;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_dev_open(test, ctx->netdev);
++	txq = netdev_get_tx_queue(ctx->netdev, 0);
++
++	t_tx_stop(ctx->conduit);
++	WRITE_ONCE(txq->trans_start, stopped);
++	t_tx_stop(ctx->conduit);
++	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, READ_ONCE(txq->trans_start), stopped);
++
++	t_tx_wake(ctx->conduit);
++	t_tx_stop(ctx->conduit);
++	KUNIT_EXPECT_NE(test, READ_ONCE(txq->trans_start), stopped);
++	t_tx_wake(ctx->conduit);
++}
++
++static void pon_tx_flow_unpaired_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *second;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	second = pon_test_conduit_create(test, &t_spare_node);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, second);
++	KUNIT_EXPECT_EQ(test, pon_conduit_register(second, &t_conduit_ops), 0);
++	KUNIT_EXPECT_NULL(test, rcu_access_pointer(second->pon_dev));
++	pon_test_dev_open(test, ctx->netdev);
++
++	t_tx_stop(second);
++	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(ctx->netdev));
++	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(second));
++
++	t_tx_stop(ctx->conduit);
++	t_tx_wake(second);
++	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(ctx->netdev));
++
++	t_tx_wake(ctx->conduit);
++	pon_test_conduit_destroy(second);
++}
++
+ static void pon_pair_conduit_later_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2995,6 +3083,9 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_xmit_no_conduit_test),
+ 	KUNIT_CASE(pon_xmit_info_test),
+ 	KUNIT_CASE(pon_xmit_busy_test),
++	KUNIT_CASE(pon_tx_flow_test),
++	KUNIT_CASE(pon_tx_flow_stop_time_test),
++	KUNIT_CASE(pon_tx_flow_unpaired_test),
+ 	KUNIT_CASE(pon_pair_conduit_later_test),
+ 	KUNIT_CASE(pon_pair_pdev_later_test),
+ 	KUNIT_CASE(pon_pair_busy_test),

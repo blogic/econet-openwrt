@@ -1,0 +1,497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 17:30:33 +0100
+Subject: [PATCH] net: pon: report the default Alloc-ID and the Port-ID of the
+ OMCC
+
+The OLT gives an ONU two identifiers outside the OMCI. The default
+Alloc-ID is equal to the ONU-ID (ITU-T G.9807.1 clause C.6.1.5.7,
+G.984.3 clause 5.5.3). The Port-ID of the GEM port of the OMCC is
+equal to the ONU-ID in G.9807.1 (clause C.6.1.5.8). It comes with the
+Configure_Port-ID message in G.984.3 (clause 9.2.3.14).
+
+Userspace could read neither. An OMCI daemon must refuse a T-CONT on the
+default Alloc-ID of another ONU. It must also refuse a GEM port on the
+Port-ID of the OMCC. It could not tell the one value of each range that
+belongs to this ONU.
+
+Add default-alloc-id and omcc-port-id to dev-get. Both are absent while
+the ONU has none. The new callback default_alloc_id reads the first one.
+The callback omcc_port replaces omcc_configured. It returns the Port-ID
+that the MAC holds or -ENODATA, which answers the old question too.
+Outside the GPON mode the core takes the Port-ID of the OMCC from the
+default Alloc-ID.
+
+Both callbacks are optional. The core does not need them itself. A PON
+MAC driver has them because only the MAC knows the ONU-ID that the OLT
+assigned and the Port-ID that the MAC holds for the OMCC. The simulated
+PON MAC has neither callback, so it reports neither attribute.
+
+Two KUnit cases read both attributes in the xgs-pon and the gpon mode.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 30 ++++++++++++-
+ Documentation/networking/pon.rst     | 14 ++++--
+ include/net/pon/types.h              | 31 ++++++++-----
+ include/uapi/linux/pon.h             |  2 +
+ net/pon/pon.h                        |  2 +
+ net/pon/pon_nl.c                     | 13 +++++-
+ net/pon/pon_state.c                  | 66 ++++++++++++++++++++++++---
+ net/pon/tests/fixture.c              | 43 +++++++++++++++---
+ net/pon/tests/nl.c                   | 67 ++++++++++++++++++++++++++++
+ net/pon/tests/pon_test.h             |  3 ++
+ 10 files changed, 243 insertions(+), 28 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -335,7 +335,7 @@ attribute-sets:
+           message of ITU-T G.984.3 (clause 9.2.3.14), which it sends to an
+           ONU in O5. The omcc-up and omcc-down events report a change.
+           Absent when the driver of a device in the gpon mode does not
+-          report the assignment.
++          report the assignment. The omcc-port-id attribute names the port.
+         type: u32
+       -
+         name: offload-block
+@@ -366,6 +366,32 @@ attribute-sets:
+           reboot-pending reports and the kernel forgets it. A request
+           without a pending Reboot_ONU message changes nothing.
+         type: flag
++      -
++        name: default-alloc-id
++        doc: |
++          The default Alloc-ID of the ONU, which is equal to its ONU-ID
++          (ITU-T G.9807.1 clause C.6.1.5.7, G.984.3 clause 5.5.3). The OLT
++          assigns it with the ONU-ID and the ONU discards it when the
++          activation ends. It carries the upstream PLOAM messages and the
++          OMCC. An Assign_Alloc-ID message cannot change it. The values 0
++          to 1020, or 0 to 253 in the gpon mode, other than this one are the
++          default Alloc-IDs of other ONUs. Absent while the ONU has no
++          ONU-ID and when the driver does not report it.
++        type: u32
++        checks:
++          max: 1020
++      -
++        name: omcc-port-id
++        doc: |
++          The Port-ID of the GEM port that carries the OMCC. In ITU-T
++          G.9807.1 it is equal to the ONU-ID (clause C.6.1.5.8). In the gpon
++          mode it is the one that the OLT assigned with the
++          Configure_Port-ID message of ITU-T G.984.3 (clause 9.2.3.14). No
++          GEM port of the OMCI can take it. Absent while the ONU has none
++          and when the driver does not report it.
++        type: u32
++        checks:
++          max: 4095
+   -
+     name: reboot
+     attributes:
+@@ -1065,6 +1091,8 @@ operations:
+             - omcc-ready
+             - offload-block
+             - reboot-pending
++            - default-alloc-id
++            - omcc-port-id
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -333,12 +333,12 @@ and the mode, so every driver answers alike. In G.9807.1 the default XGEM port
+ that carries the OMCC comes with the ONU-ID (clause C.6.1.5.8) and the OMCC is
+ ready in O5. In G.984.3 the OLT assigns the GEM port of the OMCC with the
+ Configure_Port-ID message (clause 9.2.3.14), which follows O5. The core asks
+-the driver through ``omcc_configured`` whether the OLT did. The driver
++the driver through ``omcc_port`` which Port-ID the OLT assigned. The driver
+ calls ``pon_dev_omcc_update()`` when that changes. The core sends ``omcc-up``
+ and ``omcc-down`` in ``event-ntf`` when the answer changes and nothing when it
+ does not, as for a Configure_Port-ID that repeats. When the driver of a device
+-in the GPON mode has no ``omcc_configured``, the attribute and the events are
+-absent and O5 is all that a daemon can go by. A daemon that lost a notification
++in the GPON mode has no ``omcc_port``, the attribute and the events are absent
++and O5 is all that a daemon can go by. A daemon that lost a notification
+ reads ``dev-get`` again.
+ 
+ No network device and no EtherType is involved: the OMCC carries the PDU on
+@@ -633,6 +633,14 @@ reader repeats the dump.
+ when the driver can report it. The OMCI daemon answers the ANI-G attribute
+ from it.
+ 
++``dev-get`` carries two identifiers that the OLT gave the ONU outside the
++OMCI. ``default-alloc-id`` is the default Alloc-ID, which is equal to the
++ONU-ID (G.9807.1 clause C.6.1.5.7, G.984.3 clause 5.5.3). ``omcc-port-id`` is
++the Port-ID of the GEM port of the OMCC: the ONU-ID again in G.9807.1 (clause
++C.6.1.5.8), the Port-ID of the Configure_Port-ID message in G.984.3. Both are
++absent while the ONU has none. The OMCI daemon needs them to refuse a T-CONT on
++the default Alloc-ID of another ONU and a GEM port on the Port-ID of the OMCC.
++
+ ``fec-get`` returns the FEC totals of a device, folded to 64 bits from
+ whatever width the PHY latches. The core folds them every ten seconds, so a
+ reader needs no fixed read interval. The first reading after a PON PCS is
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -1013,17 +1013,28 @@ struct pon_dev_ops {
+ 	int (*response_time)(struct pon_dev *pdev, u32 *ns);
+ 
+ 	/**
+-	 * @omcc_configured: whether the OLT assigned the GEM port of the OMCC
+-	 *		     with a Configure_Port-ID message (ITU-T G.984.3
+-	 *		     clause 9.2.3.14) and the MAC holds it, optional.
+-	 *		     The core asks in the GPON mode only and combines
+-	 *		     the answer with the activation state. Call
+-	 *		     pon_dev_omcc_update() when the answer changes in
+-	 *		     O5. Without it a device in the GPON mode does not
+-	 *		     report whether the OMCC is ready. Instance lock
+-	 *		     held.
++	 * @default_alloc_id: the default Alloc-ID of the ONU, which is equal
++	 *		      to the ONU-ID that the OLT assigned (ITU-T
++	 *		      G.9807.1 clause C.6.1.5.7, G.984.3 clause 5.5.3),
++	 *		      optional. Returns -ENODATA while the ONU has no
++	 *		      ONU-ID. Without it the device reports no default
++	 *		      Alloc-ID and, outside the GPON mode, no Port-ID
++	 *		      of the OMCC. Instance lock held.
+ 	 */
+-	bool (*omcc_configured)(struct pon_dev *pdev);
++	int (*default_alloc_id)(struct pon_dev *pdev, u16 *alloc_id);
++
++	/**
++	 * @omcc_port: the Port-ID of the GEM port of the OMCC that the OLT
++	 *	       assigned with a Configure_Port-ID message (ITU-T G.984.3
++	 *	       clause 9.2.3.14) and that the MAC holds, optional.
++	 *	       Returns -ENODATA while the MAC holds none. The core asks
++	 *	       in the GPON mode only and combines the answer with the
++	 *	       activation state. Call pon_dev_omcc_update() when the
++	 *	       answer changes in O5. Without it a device in the GPON
++	 *	       mode reports neither the Port-ID nor whether the OMCC is
++	 *	       ready. Instance lock held.
++	 */
++	int (*omcc_port)(struct pon_dev *pdev, u16 *port_id);
+ 
+ 	/**
+ 	 * @gem_xmit: send one frame on a GEM port, optional. Consumes the skb
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -187,6 +187,8 @@ enum {
+ 	PON_A_DEV_OFFLOAD_BLOCK,
+ 	PON_A_DEV_REBOOT_PENDING,
+ 	PON_A_DEV_REBOOT_ACK,
++	PON_A_DEV_DEFAULT_ALLOC_ID,
++	PON_A_DEV_OMCC_PORT_ID,
+ 
+ 	__PON_A_DEV_MAX,
+ 	PON_A_DEV_MAX = (__PON_A_DEV_MAX - 1)
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -117,6 +117,8 @@ void pon_led_service_set(struct pon_dev *pdev, bool up);
+ void pon_led_los_update(struct pon_dev *pdev);
+ 
+ void pon_dev_carrier_update(struct pon_dev *pdev);
++int pon_dev_default_alloc_id(struct pon_dev *pdev, u16 *alloc_id);
++int pon_dev_omcc_port(struct pon_dev *pdev, u16 *port_id);
+ int pon_dev_omcc_ready(struct pon_dev *pdev, bool *ready);
+ int pon_dev_fec_refresh(struct pon_dev *pdev);
+ 
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -413,7 +413,9 @@ static int pon_nl_reboot_pending_put(const struct pon_dev *pdev,
+  * in the emergency stop state O7 of ITU-T G.9807.1 Table C.12.1 and G.984.3
+  * clause 10.2.2. The readiness of the OMCC is absent when
+  * pon_dev_omcc_ready() cannot tell it. The pending Reboot_ONU request is
+- * present until userspace takes it.
++ * present until userspace takes it. The default Alloc-ID and the Port-ID of
++ * the OMCC are present while pon_dev_default_alloc_id() and
++ * pon_dev_omcc_port() answer.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, or -EMSGSIZE when the message does not fit.
+@@ -424,6 +426,7 @@ pon_nl_dev_fill(struct pon_dev *pdev, struct sk_buff *rsp,
+ {
+ 	bool omcc_ready;
+ 	void *hdr;
++	u16 id;
+ 
+ 	hdr = genlmsg_iput(rsp, info);
+ 	if (!hdr)
+@@ -469,6 +472,14 @@ pon_nl_dev_fill(struct pon_dev *pdev, struct sk_buff *rsp,
+ 	if (pon_nl_reboot_pending_put(pdev, rsp))
+ 		goto err_cancel_msg;
+ 
++	if (!pon_dev_default_alloc_id(pdev, &id) &&
++	    nla_put_u32(rsp, PON_A_DEV_DEFAULT_ALLOC_ID, id))
++		goto err_cancel_msg;
++
++	if (!pon_dev_omcc_port(pdev, &id) &&
++	    nla_put_u32(rsp, PON_A_DEV_OMCC_PORT_ID, id))
++		goto err_cancel_msg;
++
+ 	genlmsg_end(rsp, hdr);
+ 	return 0;
+ 
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -242,6 +242,57 @@ static void pon_dev_lods_count(struct pon_dev *pdev,
+ 		pdev->lods_reactivations++;
+ }
+ 
++/**
++ * pon_dev_default_alloc_id() - read the default Alloc-ID of the ONU
++ * @pdev:	PON device structure
++ * @alloc_id:	filled with the default Alloc-ID
++ *
++ * The default Alloc-ID is equal to the ONU-ID and comes with it (ITU-T
++ * G.9807.1 clause C.6.1.5.7, G.984.3 clause 5.5.3). The driver's
++ * default_alloc_id callback answers.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -ENODATA while the ONU has no ONU-ID, or -EOPNOTSUPP without the
++ * callback.
++ */
++int pon_dev_default_alloc_id(struct pon_dev *pdev, u16 *alloc_id)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	if (!pdev->ops->default_alloc_id)
++		return -EOPNOTSUPP;
++
++	return pdev->ops->default_alloc_id(pdev, alloc_id);
++}
++
++/**
++ * pon_dev_omcc_port() - read the Port-ID of the GEM port of the OMCC
++ * @pdev:	PON device structure
++ * @port_id:	filled with the Port-ID
++ *
++ * In ITU-T G.9807.1 the XGEM port of the OMCC is the default one, whose
++ * Port-ID is equal to the ONU-ID (clause C.6.1.5.8), as the default Alloc-ID
++ * is. In the GPON mode the OLT assigns the GEM port with the
++ * Configure_Port-ID message of ITU-T G.984.3 clause 9.2.3.14, which the
++ * driver's omcc_port callback answers.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -ENODATA while the ONU has no such port, or -EOPNOTSUPP without
++ * the callback of the mode.
++ */
++int pon_dev_omcc_port(struct pon_dev *pdev, u16 *port_id)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	if (pdev->mode != PON_MODE_GPON)
++		return pon_dev_default_alloc_id(pdev, port_id);
++
++	if (!pdev->ops->omcc_port)
++		return -EOPNOTSUPP;
++
++	return pdev->ops->omcc_port(pdev, port_id);
++}
++
+ /**
+  * pon_dev_omcc_ready() - test whether the OMCC can carry an OMCI PDU
+  * @pdev:	PON device structure
+@@ -250,24 +301,27 @@ static void pon_dev_lods_count(struct pon_dev *pdev,
+  * The OMCC carries traffic in O5 only. In ITU-T G.9807.1 its XGEM port is the
+  * default one, which comes with the ONU-ID (clause C.6.1.5.8), so O5 is
+  * enough. In the GPON mode the OLT must also assign its GEM port with the
+- * Configure_Port-ID message of ITU-T G.984.3 clause 9.2.3.14, which the
+- * driver's omcc_configured callback answers.
++ * Configure_Port-ID message of ITU-T G.984.3 clause 9.2.3.14, which
++ * pon_dev_omcc_port() answers.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, or -EOPNOTSUPP for a device in the GPON mode whose driver has no
+- * omcc_configured callback.
++ * omcc_port callback.
+  */
+ int pon_dev_omcc_ready(struct pon_dev *pdev, bool *ready)
+ {
+ 	bool configured = true;
++	u16 port_id;
++	int err;
+ 
+ 	lockdep_assert_held(&pdev->lock);
+ 
+ 	if (pdev->mode == PON_MODE_GPON) {
+-		if (!pdev->ops->omcc_configured)
+-			return -EOPNOTSUPP;
++		err = pon_dev_omcc_port(pdev, &port_id);
++		if (err == -EOPNOTSUPP)
++			return err;
+ 
+-		configured = pdev->ops->omcc_configured(pdev);
++		configured = !err;
+ 	}
+ 
+ 	*ready = configured && pon_dev_is_operational(pdev);
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -376,14 +376,42 @@ static int pon_test_gem_xmit(struct pon_dev *pdev, u16 gem_id,
+ }
+ 
+ /**
+- * pon_test_omcc_configured() - the omcc_configured op of the test MAC
++ * pon_test_default_alloc_id() - the default_alloc_id op of the test MAC
+  * @pdev:	PON device structure
++ * @alloc_id:	filled in with the default Alloc-ID
+  *
+- * Return: the answer the test set with pon_test_omcc_set().
++ * The default Alloc-ID is the ONU-ID that the test set.
++ *
++ * Return: 0, or -ENODATA while the test set no ONU-ID.
++ */
++static int pon_test_default_alloc_id(struct pon_dev *pdev, u16 *alloc_id)
++{
++	struct pon_test_ctx *ctx = pon_test_drv(pdev);
++
++	if (!ctx->onu_id_set)
++		return -ENODATA;
++	*alloc_id = ctx->onu_id;
++
++	return 0;
++}
++
++/**
++ * pon_test_omcc_port() - the omcc_port op of the test MAC
++ * @pdev:	PON device structure
++ * @port_id:	filled in with the Port-ID of the OMCC
++ *
++ * Return: 0, or -ENODATA while the test did not configure the OMCC with
++ * pon_test_omcc_set().
+  */
+-static bool pon_test_omcc_configured(struct pon_dev *pdev)
++static int pon_test_omcc_port(struct pon_dev *pdev, u16 *port_id)
+ {
+-	return pon_test_drv(pdev)->omcc_configured;
++	struct pon_test_ctx *ctx = pon_test_drv(pdev);
++
++	if (!ctx->omcc_configured)
++		return -ENODATA;
++	*port_id = ctx->omcc_port;
++
++	return 0;
+ }
+ 
+ /**
+@@ -528,7 +556,8 @@ const struct pon_dev_ops pon_test_ops_full = {
+ 	.pcs_link	= pon_test_pcs_link,
+ 	.tc_stats	= pon_test_tc_stats,
+ 	.response_time	= pon_test_response_time,
+-	.omcc_configured = pon_test_omcc_configured,
++	.default_alloc_id = pon_test_default_alloc_id,
++	.omcc_port	= pon_test_omcc_port,
+ 	.gem_xmit	= pon_test_gem_xmit,
+ 	.omci_xmit	= pon_test_omci_xmit,
+ 	.omci_verify	= pon_test_omci_verify,
+@@ -1259,9 +1288,9 @@ struct pon_test_link_hook *pon_test_link_hook_add(struct kunit *test, int err,
+ }
+ 
+ /**
+- * pon_test_omcc_set() - set what the omcc_configured op answers
++ * pon_test_omcc_set() - set whether the omcc_port op has a Port-ID
+  * @ctx:	the test context
+- * @configured:	the answer
++ * @configured:	whether the test MAC holds a Port-ID for the OMCC
+  *
+  * Calls pon_dev_omcc_update() afterwards, as a driver does.
+  *
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -53,6 +53,7 @@
+ #define T_GPON_PASSWORD		"0123456789"
+ #define T_GPON_PASSWORD_LONG	"0123456789a"
+ #define T_GPON_GEM_ID_XGS_OMCC	1020
++#define T_GPON_OMCC_PORT_ID	10
+ 
+ /**
+  * pon_nl_test_init() - set up a test with every op and a netlink socket
+@@ -2744,6 +2745,70 @@ static void pon_nl_omcc_gpon_no_op_test(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, pon_test_nl_ntf(ctx, PON_CMD_EVENT_NTF));
+ }
+ 
++/**
++ * t_ids_expect() - check the default Alloc-ID and the Port-ID of the OMCC
++ * @ctx:	the test context
++ * @alloc_id:	the expected default-alloc-id, or T_UNSET when absent
++ * @port_id:	the expected omcc-port-id, or T_UNSET when absent
++ *
++ * dev-get must report both attributes as given.
++ */
++static void t_ids_expect(struct pon_test_ctx *ctx, u32 alloc_id, u32 port_id)
++{
++	struct nlattr *tb[PON_A_DEV_MAX + 1];
++
++	t_dev_get(ctx, tb);
++	if (alloc_id == T_UNSET)
++		KUNIT_EXPECT_NULL(ctx->test, tb[PON_A_DEV_DEFAULT_ALLOC_ID]);
++	else
++		KUNIT_EXPECT_EQ(ctx->test,
++				t_u32(ctx, tb[PON_A_DEV_DEFAULT_ALLOC_ID]),
++				alloc_id);
++	if (port_id == T_UNSET)
++		KUNIT_EXPECT_NULL(ctx->test, tb[PON_A_DEV_OMCC_PORT_ID]);
++	else
++		KUNIT_EXPECT_EQ(ctx->test,
++				t_u32(ctx, tb[PON_A_DEV_OMCC_PORT_ID]),
++				port_id);
++}
++
++static void pon_nl_dev_get_ids_xgspon_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_ids_expect(ctx, T_UNSET, T_UNSET);
++
++	ctx->onu_id = T_ONU_ID;
++	ctx->onu_id_set = true;
++	ctx->omcc_port = T_GPON_OMCC_PORT_ID;
++	t_ids_expect(ctx, T_ONU_ID, T_ONU_ID);
++
++	pon_test_ops_set(ctx, &pon_test_ops);
++	t_ids_expect(ctx, T_UNSET, T_UNSET);
++}
++
++static void pon_nl_dev_get_ids_gpon_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_mode_gpon_set(ctx);
++	ctx->omcc_port = T_GPON_OMCC_PORT_ID;
++	t_ids_expect(ctx, T_UNSET, T_UNSET);
++
++	ctx->onu_id = T_ONU_ID;
++	ctx->onu_id_set = true;
++	t_ids_expect(ctx, T_ONU_ID, T_UNSET);
++
++	pon_test_omcc_set(ctx, true);
++	t_ids_expect(ctx, T_ONU_ID, T_GPON_OMCC_PORT_ID);
++
++	pon_test_omcc_set(ctx, false);
++	t_ids_expect(ctx, T_ONU_ID, T_UNSET);
++
++	pon_test_ops_set(ctx, &pon_test_ops);
++	t_ids_expect(ctx, T_UNSET, T_UNSET);
++}
++
+ static void pon_nl_event_reboot_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4948,6 +5013,8 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_fec_totals_test),
+ 	KUNIT_CASE(pon_nl_fec_upstream_test),
+ 	KUNIT_CASE(pon_nl_event_alloc_test),
++	KUNIT_CASE(pon_nl_dev_get_ids_xgspon_test),
++	KUNIT_CASE(pon_nl_dev_get_ids_gpon_test),
+ 	KUNIT_CASE(pon_nl_event_reboot_test),
+ 	KUNIT_CASE(pon_nl_event_mib_reset_test),
+ 	KUNIT_CASE(pon_nl_reboot_pending_test),
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -95,6 +95,9 @@ struct pon_test_ctx {
+ 	bool upstream_fec;
+ 	int upstream_fec_err;
+ 	bool omcc_configured;
++	u16 omcc_port;
++	bool onu_id_set;
++	u16 onu_id;
+ 	unsigned int gem_xmits;
+ 	u16 gem_xmit_id;
+ 	int gem_xmit_err;

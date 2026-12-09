@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 6 Nov 2026 15:43:55 +0100
+Subject: [PATCH] net: pon: take the keys the OLT sends over the OMCI
+
+ITU-T G.988 clause 9.13.11 lets the OLT authenticate the ONU over the
+OMCI. The authentication ends with a master session key, from which
+the ONU derives its session key, integrity keys and KEK (ITU-T G.9807.1
+clause C.15.3.3). The same managed entity carries the broadcast keys of
+the multicast GEM ports of key ring 2, encrypted with the KEK (clause
+C.15.5.4). The OMCI runs in userspace, so both keys reach the kernel
+from there. The PON MAC driver holds the key hierarchy.
+
+Add two write-only operations:
+
+- msk-set takes the master session key (16 bytes) and hands it to the
+  new msk_set op. The driver switches the OMCI integrity key at once
+  and the PLOAM integrity key and the KEK with the next Registration
+  (clause C.15.8.2). Refused with ENETDOWN outside O5.
+- bcast-key-set installs the broadcast key of key index 1 or 2, still
+  encrypted with the KEK, through the new bcast_key_set op, or clears
+  the index without a key. A key is refused with ENETDOWN outside O5.
+  A clear is not.
+
+Both carry key material towards the kernel only: no reply, notification
+or dump carries a key. The core clears its stack copy. This is the one
+exception to the rule that no key material crosses the family. pon.rst
+says so. Both need admin permission. gem-new now takes the broadcast
+key ring when the driver has bcast_key_set.
+
+In G-PON the master session key derives nothing. It encrypts the data
+key of the Encryption_Key message (ITU-T G.984.3 Annex B). No broadcast
+key exists there (G.988 clause 9.13.11). The OMCI integrity field is a
+CRC-32 without a key (G.988 clauses 11.2.7 and 11.2.8). The
+specification and the kernel-doc of omci_verify, msk_set and
+bcast_key_set say so.
+
+The attributes and operations are appended to pon.yaml. The generated
+files are regenerated.
+
+ITU-T G.9807.1 clause C.15.2.2 has the OLT and the ONU discard the MSK
+and the keys derived from it at the start of the activation cycle of the
+ONU. The core keeps no copy of the key, so the rule belongs to the
+contract of the msk_set callback, whose kernel-doc says so.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 74 ++++++++++++++++++++++-
+ Documentation/networking/pon.rst     | 28 +++++++--
+ include/net/pon/types.h              | 36 ++++++++++-
+ include/uapi/linux/pon.h             |  5 ++
+ net/pon/pon-nl-gen.c                 | 31 ++++++++++
+ net/pon/pon-nl-gen.h                 |  2 +
+ net/pon/pon_nl.c                     | 90 +++++++++++++++++++++++++++-
+ net/pon/pon_omci.c                   |  7 ++-
+ 8 files changed, 260 insertions(+), 13 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -252,6 +252,36 @@ attribute-sets:
+           Only the OLT takes the ONU out of the state, so dev-set has no way
+           to clear it.
+         type: flag
++      -
++        name: msk
++        doc: |
++          Master session key of an OMCI authentication, ITU-T G.988 clause
++          9.13.11: the 16 bytes of AES-CMAC(PSK, OLT_challenge |
++          ONU_challenge). Write only: it is a key and no reply or
++          notification carries it.
++        type: binary
++        checks:
++          exact-len: 16
++      -
++        name: bcast-key-index
++        doc: |
++          Key index of a broadcast key, as the XGEM header of an encrypted
++          multicast frame carries it (ITU-T G.9807.1 clause C.15.4.2): 1 or
++          2. Index 0 means cleartext and 3 is reserved.
++        type: u32
++        checks:
++          min: 1
++          max: 2
++      -
++        name: bcast-key
++        doc: |
++          Broadcast key of a key index as the OLT wrote it into the
++          broadcast key table of ITU-T G.988 clause 9.13.11: 16 bytes,
++          encrypted with AES-ECB under the KEK (ITU-T G.9807.1 clause
++          C.15.5.4). Write only: no reply or notification carries it.
++        type: binary
++        checks:
++          exact-len: 16
+   -
+     name: tcont
+     attributes:
+@@ -315,7 +345,8 @@ attribute-sets:
+         name: key-ring
+         doc: |
+           Encryption key ring of the GEM port. Absent means none. The
+-          kernel refuses broadcast, since it takes no broadcast key.
++          kernel refuses broadcast when the driver takes no broadcast key
++          (bcast-key-set).
+         type: u32
+         enum: gem-key-ring
+   -
+@@ -1183,6 +1214,47 @@ operations:
+         reader that misses one notification is still correct after the next.
+       notify: alarm-get
+       mcgrp: state
++    -
++      name: msk-set
++      doc: |
++        Hand the master session key of an OMCI authentication (ITU-T G.988
++        clause 9.13.11) to the PON MAC, which derives its session key,
++        integrity keys and KEK from it (ITU-T G.9807.1 clause C.15.3.3). The
++        OMCI integrity key switches at once, the PLOAM integrity key and the
++        KEK with the next Registration (clause C.15.8.2). A device in the
++        gpon mode derives no key from it. It encrypts the data key of the
++        Encryption_Key message with it (ITU-T G.984.3 Annex B). Refused
++        with EOPNOTSUPP when the driver takes no master session key and
++        with ENETDOWN outside O5.
++      attribute-set: dev
++      flags: [admin-perm]
++      do:
++        request:
++          attributes:
++            - id
++            - msk
++        pre: pon-device-get-locked
++        post: pon-device-unlock
++    -
++      name: bcast-key-set
++      doc: |
++        Install the broadcast key of a key index, which decrypts the
++        multicast GEM ports of key ring 2 (ITU-T G.988 clause 9.2.3), or
++        clear the index when bcast-key is absent. Installing a key is
++        refused with ENETDOWN outside O5, since the KEK that decrypts it
++        exists only then. Clearing is not. Refused with EOPNOTSUPP when the
++        driver takes no broadcast key. G.988 defines broadcast keys for
++        G.987 systems only, so no device in the gpon mode takes one.
++      attribute-set: dev
++      flags: [admin-perm]
++      do:
++        request:
++          attributes:
++            - id
++            - bcast-key-index
++            - bcast-key
++        pre: pon-device-get-locked
++        post: pon-device-unlock
+ 
+ mcast-groups:
+   list:
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -478,12 +478,28 @@ clause 10.2.2). In one request with ``enable`` the state is applied first: the
+ link starts in O7 with the transmitter off and the ONU listens for the OLT to
+ enable it.
+ 
+-No key material crosses this interface in either direction. ``gem-new`` selects
+-the key ring of each GEM port, as G.988 clause 9.2.3 defines it. The key
+-ring alone decides whether a GEM port is encrypted and in which direction. The
+-keys themselves are derived and rotated below. The broadcast key ring is
+-refused, because the OLT distributes those keys over the OMCI and the kernel
+-takes none.
++``gem-new`` selects the key ring of each GEM port, as G.988 clause 9.2.3
++defines it. The key ring alone decides whether a GEM port is encrypted and in
++which direction. The unicast keys are derived and rotated below and never
++cross this interface.
++
++Two keys come from the management plane, because the OLT sends them over the
++OMCI. They cross the interface only towards the kernel. ``msk-set`` hands
++over the master session key of an OMCI authentication (G.988 clause 9.13.11).
++The driver derives its session key, integrity keys and KEK from it (G.9807.1
++clause C.15.3.3) and switches the OMCI integrity key at once, the PLOAM
++integrity key and the KEK with the next Registration (clause C.15.8.2).
++A device in the GPON mode derives nothing from the master session key. It
++encrypts the data key of its Encryption_Key message with it, which is the
++optional Annex B of G.984.3. ``bcast-key-set`` installs the broadcast key of
++key index 1 or 2 as the OLT wrote it, encrypted with the KEK (G.9807.1 clause
++C.15.5.4), or clears the index. G-PON has no broadcast key: G.988 clause
++9.13.11 defines them for G.987 systems only. Both are write only: no reply,
++notification or dump carries a key. Both are refused with ``-ENETDOWN``
++outside O5, except the clear. Both answer ``-EOPNOTSUPP`` when the driver does
++not take the key. A driver without the
++``bcast_key_set`` operation keeps the broadcast key ring refused at
++``gem-new``.
+ 
+ Internals
+ =========
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -57,6 +57,7 @@ struct pon_delayed_work {
+ 
+ #define PON_SERIAL_LEN		PON_PLOAM_SN_LEN
+ #define PON_REG_ID_LEN		PON_PLOAM_REG_ID_LEN
++#define PON_KEY_LEN		16
+ 
+ /**
+  * struct pon_identity - what dev-set delivers, identity and the settings
+@@ -727,13 +728,46 @@ struct pon_dev_ops {
+ 	 *		 and ends with the 4 byte MIC, which the driver checks
+ 	 *		 with its OMCI integrity key and strips on success
+ 	 *		 (ITU-T G.9807.1 clause C.15.7.2). The check is the
+-	 *		 driver's because the key never reaches the core.
++	 *		 driver's because the key never reaches the core. In
++	 *		 the GPON mode the 4 bytes are a CRC-32 without a key
++	 *		 (ITU-T G.988 clauses 11.2.7 and 11.2.8).
+ 	 *		 Return 0 to deliver it, a negative errno to drop it.
+ 	 *		 Without it such a PDU is dropped. Runs in the
+ 	 *		 instance's context with the lock held and may sleep.
+ 	 */
+ 	int (*omci_verify)(struct pon_dev *pdev, struct sk_buff *skb);
+ 
++	/**
++	 * @msk_set: take the master session key of an OMCI authentication
++	 *	     (ITU-T G.988 clause 9.13.11) of PON_KEY_LEN bytes. Derive
++	 *	     the session key, the integrity keys and the KEK from it
++	 *	     (ITU-T G.9807.1 clause C.15.3.3). The OMCI integrity key
++	 *	     switches at once, the PLOAM integrity key and the KEK with
++	 *	     the next Registration (clause C.15.8.2). In the GPON mode
++	 *	     derive nothing. The key encrypts the data key of the
++	 *	     Encryption_Key message with AES-128 in ECB mode (ITU-T
++	 *	     G.984.3 Annex B clause B.2.3). Optional, called
++	 *	     in O5 only. The core keeps no copy of the key. The driver
++	 *	     discards the key and every key derived from it at the
++	 *	     start of the next activation cycle, as ITU-T G.9807.1
++	 *	     clause C.15.2.2 has the ONU do. Instance lock held.
++	 */
++	int (*msk_set)(struct pon_dev *pdev, const u8 *msk,
++		       struct netlink_ext_ack *extack);
++
++	/**
++	 * @bcast_key_set: install the broadcast key of key index 1 or 2,
++	 *		   PON_KEY_LEN bytes encrypted with the KEK (ITU-T
++	 *		   G.9807.1 clause C.15.5.4), or clear the index when
++	 *		   @key is NULL. Optional. Without it the broadcast key
++	 *		   ring is refused at gem-new. A key is installed in O5
++	 *		   only. The core keeps no copy of the key. A driver
++	 *		   of a GPON only MAC leaves it NULL: broadcast keys
++	 *		   are for G.987 systems (ITU-T G.988 clause 9.13.11).
++	 *		   Instance lock held.
++	 */
++	int (*bcast_key_set)(struct pon_dev *pdev, u8 index, const u8 *key,
++			     struct netlink_ext_ack *extack);
+ };
+ 
+ #endif /* __NET_PON_TYPES_H */
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -154,6 +154,9 @@ enum {
+ 	PON_A_DEV_ENABLE,
+ 	PON_A_DEV_RESPONSE_TIME,
+ 	PON_A_DEV_DISABLED,
++	PON_A_DEV_MSK,
++	PON_A_DEV_BCAST_KEY_INDEX,
++	PON_A_DEV_BCAST_KEY,
+ 
+ 	__PON_A_DEV_MAX,
+ 	PON_A_DEV_MAX = (__PON_A_DEV_MAX - 1)
+@@ -346,6 +349,8 @@ enum {
+ 	PON_CMD_OMCI_STATS_GET,
+ 	PON_CMD_ALARM_GET,
+ 	PON_CMD_ALARM_NTF,
++	PON_CMD_MSK_SET,
++	PON_CMD_BCAST_KEY_SET,
+ 
+ 	__PON_CMD_MAX,
+ 	PON_CMD_MAX = (__PON_CMD_MAX - 1)
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -169,6 +169,19 @@ static const struct nla_policy pon_alarm_get_nl_policy[PON_A_ALARM_DEV_ID + 1] =
+ 	[PON_A_ALARM_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ };
+ 
++/* PON_CMD_MSK_SET - do */
++static const struct nla_policy pon_msk_set_nl_policy[PON_A_DEV_MSK + 1] = {
++	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
++	[PON_A_DEV_MSK] = NLA_POLICY_EXACT_LEN(16),
++};
++
++/* PON_CMD_BCAST_KEY_SET - do */
++static const struct nla_policy pon_bcast_key_set_nl_policy[PON_A_DEV_BCAST_KEY + 1] = {
++	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
++	[PON_A_DEV_BCAST_KEY_INDEX] = NLA_POLICY_RANGE(NLA_U32, 1, 2),
++	[PON_A_DEV_BCAST_KEY] = NLA_POLICY_EXACT_LEN(16),
++};
++
+ /* Ops table for pon */
+ static const struct genl_split_ops pon_nl_ops[] = {
+ 	{
+@@ -362,6 +375,24 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.dumpit	= pon_nl_alarm_get_dumpit,
+ 		.flags	= GENL_CMD_CAP_DUMP,
+ 	},
++	{
++		.cmd		= PON_CMD_MSK_SET,
++		.pre_doit	= pon_device_get_locked,
++		.doit		= pon_nl_msk_set_doit,
++		.post_doit	= pon_device_unlock,
++		.policy		= pon_msk_set_nl_policy,
++		.maxattr	= PON_A_DEV_MSK,
++		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
++	},
++	{
++		.cmd		= PON_CMD_BCAST_KEY_SET,
++		.pre_doit	= pon_device_get_locked,
++		.doit		= pon_nl_bcast_key_set_doit,
++		.post_doit	= pon_device_unlock,
++		.policy		= pon_bcast_key_set_nl_policy,
++		.maxattr	= PON_A_DEV_BCAST_KEY,
++		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
++	},
+ };
+ 
+ static const struct genl_multicast_group pon_nl_mcgrps[] = {
+--- a/net/pon/pon-nl-gen.h
++++ b/net/pon/pon-nl-gen.h
+@@ -42,6 +42,8 @@ int pon_nl_tc_stats_get_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_omci_stats_get_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_alarm_get_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_alarm_get_dumpit(struct sk_buff *skb, struct netlink_callback *cb);
++int pon_nl_msk_set_doit(struct sk_buff *skb, struct genl_info *info);
++int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info);
+ 
+ enum {
+ 	PON_NLGRP_MGMT,
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -1315,7 +1315,8 @@ static bool pon_gem_cfg_same(const struct pon_gem_cfg *existing,
+  *
+  * Creates the GEM port of the GEM port network CTP of ITU-T G.988 clause
+  * 9.2.3. The policy holds the GEM port ID to the assignable range of ITU-T
+- * G.9807.1 Table C.6.6. The broadcast key ring of clause 9.2.3 is refused.
++ * G.9807.1 Table C.6.6. The broadcast key ring of clause 9.2.3 is refused
++ * when the driver takes no broadcast key (the bcast_key_set op).
+  * A GEM port with an upstream half names its T-CONT and takes the alloc-id of
+  * it. A downstream GEM port names none. A request for a GEM port that exists
+  * with the same attributes succeeds and changes nothing.
+@@ -1355,7 +1356,8 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 	}
+ 	cfg.key_ring = nla_get_u32_default(info->attrs[PON_A_GEM_KEY_RING],
+ 					   PON_GEM_KEY_RING_NONE);
+-	if (cfg.key_ring == PON_GEM_KEY_RING_BROADCAST) {
++	if (cfg.key_ring == PON_GEM_KEY_RING_BROADCAST &&
++	    !pdev->ops->bcast_key_set) {
+ 		NL_SET_ERR_MSG_ATTR(info->extack,
+ 				    info->attrs[PON_A_GEM_KEY_RING],
+ 				    "broadcast keys are not supported");
+@@ -2400,6 +2402,90 @@ int pon_nl_gem_map_get_dumpit(struct sk_buff *rsp, struct netlink_callback *cb)
+ 				 pon_nl_gem_map_fill_pos);
+ }
+ 
++/* Keys of the OMCI authentication */
++
++/**
++ * pon_nl_msk_set_doit() - handle PON_CMD_MSK_SET
++ * @skb: the request
++ * @info: the request info, user_ptr[0] holds the device
++ *
++ * Hands the master session key of an OMCI authentication (ITU-T G.988 clause
++ * 9.13.11) to the msk_set op. The authentication runs over the OMCC, which
++ * exists in O5 only. The copy of the key on the stack is cleared on every
++ * exit. No reply or notification carries it.
++ *
++ * Context: Called with the device lock held by pon_device_get_locked().
++ * Return: 0, -EINVAL without the key, -EOPNOTSUPP without the op, -ENETDOWN
++ * outside O5, or the error of the op.
++ */
++int pon_nl_msk_set_doit(struct sk_buff *skb, struct genl_info *info)
++{
++	struct pon_dev *pdev = info->user_ptr[0];
++	u8 msk[PON_KEY_LEN];
++	int err;
++
++	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_MSK))
++		return -EINVAL;
++	if (!pdev->ops->msk_set)
++		return -EOPNOTSUPP;
++	if (pdev->ploam != PON_PLOAM_STATE_O5) {
++		NL_SET_ERR_MSG(info->extack,
++			       "a master session key is taken in O5 only");
++		return -ENETDOWN;
++	}
++
++	nla_memcpy(msk, info->attrs[PON_A_DEV_MSK], sizeof(msk));
++	err = pdev->ops->msk_set(pdev, msk, info->extack);
++	memzero_explicit(msk, sizeof(msk));
++
++	return err;
++}
++
++/**
++ * pon_nl_bcast_key_set_doit() - handle PON_CMD_BCAST_KEY_SET
++ * @skb: the request
++ * @info: the request info, user_ptr[0] holds the device
++ *
++ * Installs the broadcast key of a key index, still encrypted with the KEK as
++ * ITU-T G.9807.1 clause C.15.5.4 has the OLT send it, or clears the index
++ * when the request carries no key. The driver decrypts it with the KEK,
++ * which exists in O5 only, so a key is refused outside O5. A clear is not.
++ * The copy of the key on the stack is cleared on every exit. No reply or
++ * notification carries it.
++ *
++ * Context: Called with the device lock held by pon_device_get_locked().
++ * Return: 0, -EINVAL without the key index, -EOPNOTSUPP without the op,
++ * -ENETDOWN for a key outside O5, or the error of the op.
++ */
++int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info)
++{
++	struct nlattr *attr = info->attrs[PON_A_DEV_BCAST_KEY];
++	struct pon_dev *pdev = info->user_ptr[0];
++	u8 key[PON_KEY_LEN];
++	u8 index;
++	int err;
++
++	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_BCAST_KEY_INDEX))
++		return -EINVAL;
++	if (!pdev->ops->bcast_key_set)
++		return -EOPNOTSUPP;
++	index = nla_get_u32(info->attrs[PON_A_DEV_BCAST_KEY_INDEX]);
++	if (!attr)
++		return pdev->ops->bcast_key_set(pdev, index, NULL,
++						info->extack);
++	if (pdev->ploam != PON_PLOAM_STATE_O5) {
++		NL_SET_ERR_MSG_ATTR(info->extack, attr,
++				    "a broadcast key is taken in O5 only");
++		return -ENETDOWN;
++	}
++
++	nla_memcpy(key, attr, sizeof(key));
++	err = pdev->ops->bcast_key_set(pdev, index, key, info->extack);
++	memzero_explicit(key, sizeof(key));
++
++	return err;
++}
++
+ #if IS_ENABLED(CONFIG_KUNIT)
+ /**
+  * pon_nl_family_get() - the pon generic netlink family
+--- a/net/pon/pon_omci.c
++++ b/net/pon/pon_omci.c
+@@ -130,9 +130,10 @@ static void pon_omci_deliver(struct pon_dev *pdev, struct sk_buff *skb)
+  * @skb:	the PDU the MAC passed up unchecked, ending with its MIC
+  *
+  * The driver's omci_verify callback checks and strips the MIC (ITU-T
+- * G.9807.1 clause C.15.7.2). A PDU that fails is freed and counted as an
+- * error. A PDU that cannot be made linear is freed and counted as dropped,
+- * because its integrity was never checked.
++ * G.9807.1 clause C.15.7.2, or G.988 clauses 11.2.7 and 11.2.8 for the CRC-32
++ * of a GPON device). A PDU that fails is freed and counted as an error. A PDU
++ * that cannot be made linear is freed and counted as dropped, because its
++ * integrity was never checked.
+  *
+  * Context: The instance's context, with @pdev->lock held.
+  * Return: true when the PDU passed and is now bare, false when it is gone.

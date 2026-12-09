@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 16:09:30 +0100
+Subject: [PATCH] net: pon: validate the activation edges of a GPON device
+
+pon_dev_state_report() checked every device against one table of legal
+edges, written from ITU-T G.9807.1 Table C.12.4. A G-PON ONU runs the
+state machine of ITU-T G.984.3, which has other edges, so a correct
+GPON driver was warned about and an incorrect one was not.
+
+Add a second table for the GPON mode from G.984.3 Table 10-1 and pass
+the mode to pon_state_edge_legal(). The edges that differ:
+
+- O2 and O3 are states of their own. O2 to O4 is not an edge.
+- TO1 covers O3 and O4 and its expiry leads to O2. A Deactivate_ONU-ID
+  message leads to O2 from O4, O5 and O6.
+- A loss of the downstream signal in O5 leads to O6 only. O5 to O1 is
+  not an edge.
+- O6 is left for O4 on a broadcast POPUP message, for O5 on a directed
+  one and for O1 when TO2 expires. A Disable_Serial_Number message
+  leads from O6 to O7.
+- O7 is left for O2.
+
+O1 to O7 stays legal as in the other table. It is the power up row of
+Table 10-1: an ONU whose last state was O7 starts in O7 and a driver
+that reported O1 first reports the restored state as that edge. Any
+state is legal after the unknown state.
+
+The carrier needs no change. It is up in O5 and O6 only, so it falls on
+both new edges out of O6. The offloaded flows are flushed on every
+edge.
+
+The LODS counters need one. O6 to O4 on a GPON device now counts as a
+reactivation by LODS: the synchronization is back but the ONU ranges
+again. O6 to O2 counts as nothing, because the OLT deactivated the ONU
+and the loss did not decide the outcome.
+
+The table has no edge for a driver that stops the link in O5 or in O7
+and reports O1, which the other table permits.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  4 +-
+ Documentation/networking/pon.rst     | 13 ++++++-
+ net/pon/pon_state.c                  | 55 +++++++++++++++++++++++++---
+ 3 files changed, 64 insertions(+), 8 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -661,7 +661,9 @@ attribute-sets:
+         name: lods-reactivations
+         doc: |
+           Losses of downstream synchronization that ended in a new
+-          activation, the edges O6 to O1, monotonic.
++          activation, the edges O6 to O1, monotonic. A device in the gpon
++          mode also counts the edges O6 to O4, where a broadcast POPUP
++          message of ITU-T G.984.3 has the ONU range again.
+         type: uint
+   -
+     name: ploam-ds-stats
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -16,7 +16,8 @@ the windows the OLT grants it.
+ The subsystem implements ITU-T G.9807.1 (XGS-PON): the PLOAM codec and the
+ alarm set are those of G.9807.1. The uapi also names the modes of G.984
+ (GPON) and G.987 (XG-PON), as well as the activation state o3 of G.984.3. For
+-a device in the GPON mode the core applies the identifier ranges of G.984.3.
++a device in the GPON mode the core applies the identifier ranges and the
++activation state table of G.984.3.
+ A device in the XG-PON mode gets those of G.9807.1, without the GEM port IDs
+ 1021 and 1022, which Table C.6.6 keeps from an XG-PON ONU. A device lists the
+ modes it supports in its capabilities. The core
+@@ -117,6 +118,16 @@ vendor state or a vendor meaning. The states are the union of G.984.3 and
+ G.9807.1: G.9807.1 has one Serial Number state, O2-3 (Table C.12.1), which a
+ driver reports as ``o2``. Only a G.984.3 device reports ``o3``.
+ 
++The core holds one table of legal edges per Recommendation. A device in the
++GPON mode is checked against G.984.3 Table 10-1 and every other device
++against G.9807.1 Table C.12.4. The two differ. A G-PON ONU falls back to O2
++when its timer TO1 expires or the OLT deactivates it. An XGS-PON ONU falls
++back to the Serial Number state O2-3 when TO1 expires and to O1 when the OLT
++deactivates it. A loss of the downstream signal in O5 never takes a G-PON ONU
++to O1 directly. From O6 a POPUP message takes it to O4 or to O5 and the
++expiry of the timer TO2 takes it to O1. It leaves O7 for O2, where an XGS-PON
++ONU leaves O7 for O1.
++
+ The core logs every edge it publishes at info level, one line per edge, for
+ example ``pon0: PLOAM state O5 -> O6``. The log names the Serial Number state
+ ``O2-3`` in every mode but GPON. A repeated report logs nothing.
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -3,6 +3,7 @@
+ 
+ #include <kunit/visibility.h>
+ #include <linux/bits.h>
++#include <linux/build_bug.h>
+ #include <linux/ethtool.h>
+ #include <linux/jiffies.h>
+ #include <linux/netdevice.h>
+@@ -27,6 +28,24 @@ static const u32 pon_state_legal[] = {
+ 	[PON_PLOAM_STATE_O7]	  = PON_S(O1),
+ };
+ 
++static const u32 pon_state_legal_gpon[] = {
++	[PON_PLOAM_STATE_UNKNOWN] = PON_S(O1) | PON_S(O2) | PON_S(O3) |
++				    PON_S(O4) | PON_S(O5) | PON_S(O6) |
++				    PON_S(O7),
++	[PON_PLOAM_STATE_O1]	  = PON_S(O2) | PON_S(O7),
++	[PON_PLOAM_STATE_O2]	  = PON_S(O1) | PON_S(O3) | PON_S(O7),
++	[PON_PLOAM_STATE_O3]	  = PON_S(O1) | PON_S(O2) | PON_S(O4) |
++				    PON_S(O7),
++	[PON_PLOAM_STATE_O4]	  = PON_S(O1) | PON_S(O2) | PON_S(O5) |
++				    PON_S(O7),
++	[PON_PLOAM_STATE_O5]	  = PON_S(O2) | PON_S(O6) | PON_S(O7),
++	[PON_PLOAM_STATE_O6]	  = PON_S(O1) | PON_S(O2) | PON_S(O4) |
++				    PON_S(O5) | PON_S(O7),
++	[PON_PLOAM_STATE_O7]	  = PON_S(O2),
++};
++
++static_assert(ARRAY_SIZE(pon_state_legal_gpon) == ARRAY_SIZE(pon_state_legal));
++
+ static const char *const pon_state_names[] = {
+ 	[PON_PLOAM_STATE_UNKNOWN] = "unknown",
+ 	[PON_PLOAM_STATE_O1]	  = "O1",
+@@ -40,22 +59,37 @@ static const char *const pon_state_names[] = {
+ 
+ /**
+  * pon_state_edge_legal() - test an activation edge against the state machine
++ * @mode:	the mode of the device, enum pon_mode
+  * @from:	the state being left, enum pon_ploam_state
+  * @to:		the state being entered, enum pon_ploam_state
+  *
+- * The edges follow the ONU activation cycle state transition table, ITU-T
+- * G.9807.1 clause C.12.1.4.3, Table C.12.4, over the states of Table C.12.1.
++ * In the GPON mode the edges are those of pon_state_legal_gpon, which follow
++ * the ONU activation states functional transitions of ITU-T G.984.3 clause
++ * 10.2.4, Table 10-1. A G-PON ONU has an O2 and an O3 of its own, falls back
++ * to O2 when TO1 expires or the OLT deactivates it, leaves O6 for O4 or O5
++ * on a POPUP message and leaves O7 for O2. O1 to O7 is the power up row of
++ * the table: an ONU whose last state was O7 starts there, which a driver
++ * that reported O1 first reports as that edge.
+  *
+- * Return: true when pon_state_legal permits the edge, false otherwise or
++ * In every other mode the edges are those of pon_state_legal, which follow
++ * the ONU activation cycle state transition table, ITU-T G.9807.1 clause
++ * C.12.1.4.3, Table C.12.4, over the states of Table C.12.1.
++ *
++ * Return: true when the table of @mode permits the edge, false otherwise or
+  * when @from is out of range.
+  */
+-static bool pon_state_edge_legal(enum pon_ploam_state from,
++static bool pon_state_edge_legal(enum pon_mode mode, enum pon_ploam_state from,
+ 				 enum pon_ploam_state to)
+ {
++	const u32 *legal = pon_state_legal;
++
+ 	if (from >= ARRAY_SIZE(pon_state_legal))
+ 		return false;
+ 
+-	return !!(pon_state_legal[from] & BIT(to));
++	if (mode == PON_MODE_GPON)
++		legal = pon_state_legal_gpon;
++
++	return !!(legal[from] & BIT(to));
+ }
+ 
+ /**
+@@ -171,6 +205,12 @@ EXPORT_SYMBOL_IF_KUNIT(pon_dev_carrier_update);
+  * count and the ONU reactivation by LODS events of ITU-T G.988 clause 9.2.23
+  * and clause 9.2.15.
+  *
++ * A GPON device has two more edges out of O6. O6 to O4 is the broadcast
++ * POPUP message of ITU-T G.984.3 Table 10-1: the synchronization is back but
++ * the ONU ranges again, so the edge counts as a reactivation. O6 to O2 is a
++ * Deactivate_ONU-ID message, which is the OLT's decision and not an outcome
++ * of the loss, so it counts as nothing. Neither edge exists in another mode.
++ *
+  * Context: Called with @pdev->lock held.
+  */
+ static void pon_dev_lods_count(struct pon_dev *pdev,
+@@ -183,6 +223,9 @@ static void pon_dev_lods_count(struct pon_dev *pdev,
+ 		pdev->lods_restored++;
+ 	else if (from == PON_PLOAM_STATE_O6 && to == PON_PLOAM_STATE_O1)
+ 		pdev->lods_reactivations++;
++	else if (pdev->mode == PON_MODE_GPON &&
++		 from == PON_PLOAM_STATE_O6 && to == PON_PLOAM_STATE_O4)
++		pdev->lods_reactivations++;
+ }
+ 
+ /**
+@@ -241,7 +284,7 @@ int pon_dev_state_report(struct pon_dev *pdev, enum pon_ploam_state state)
+ 	if (state == old)
+ 		return 0;
+ 
+-	if (!pon_state_edge_legal(old, state)) {
++	if (!pon_state_edge_legal(pdev->mode, old, state)) {
+ 		if (net_ratelimit())
+ 			netdev_warn(pdev->main_netdev,
+ 				    "activation went %s to %s, which the standard does not permit\n",

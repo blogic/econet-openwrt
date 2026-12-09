@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 17:08:28 +0100
+Subject: [PATCH] net: pon: read the BIP error count from the PON PCS
+
+A G-PON OLT sets a BER interval with the BER Interval message. At the
+end of each interval the ONU reports the number of downstream BIP
+errors it counted in an REI message (ITU-T G.984.3 clause 9.2.4.8).
+The BIP field of clause 8.1.3.4 is checked by the receiver, which is
+the PHY on a MAC that does not decode the downstream frames itself.
+The MAC driver builds the REI message and has no way to read the
+count.
+
+Add the optional pcs_get_bip_errors op to struct pon_pcs_ops and
+pon_dev_pcs_bip_errors() for the MAC driver. The count is a running
+total of 32 bits that goes back only when it wraps, which is the rule
+the FEC counters of a PCS follow. The driver reports the difference
+of two reads.
+
+The core does not call the op. A PON MAC driver needs it for the REI
+message. The op is optional because not every PCS counts these
+errors.
+
+An alternative was a member of struct pon_fec_stats. The BIP errors
+are no FEC counter. They would also reach the fec-get reply of the
+uapi, which nothing asked for.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/net/pon/pcs.h | 17 ++++++++++++-----
+ net/pon/pon_pcs.c     | 30 +++++++++++++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 6 deletions(-)
+
+--- a/include/net/pon/pcs.h
++++ b/include/net/pon/pcs.h
+@@ -43,12 +43,17 @@ struct pon_pcs_state {
+  *		       a reset, a retrain or a loss of signal, adds what they
+  *		       held to a running total first. Return 0, or a negative
+  *		       errno
++ * @pcs_get_bip_errors: read the count of the downstream BIP errors, the
++ *			mismatches of the BIP field of ITU-T G.984.3 clause
++ *			8.1.3.4, optional. The count is a running total of 32
++ *			bits that goes back only when it wraps, as the FEC
++ *			counters do. Return 0, or a negative errno
+  *
+- * Every member is mandatory. The core calls both in process context with
+- * the instance lock held: from the instance's context, from a netlink
+- * handler, from ethtool with rtnl held too, or from a driver callback that
+- * reads the level through pon_dev_pcs_sync(). Both may sleep and neither
+- * may take rtnl.
++ * @pcs_get_state and @pcs_get_fec_stats are mandatory. The core calls the
++ * ops in process context with the instance lock held: from the instance's
++ * context, from a netlink handler, from ethtool with rtnl held too, or from a
++ * driver callback that reads through pon_dev_pcs_sync() or
++ * pon_dev_pcs_bip_errors(). They may sleep and none may take rtnl.
+  *
+  * The provider reports a change of the state with pon_pcs_change(). The
+  * rules of the report:
+@@ -77,6 +82,7 @@ struct pon_pcs_ops {
+ 	int (*pcs_get_state)(struct pon_pcs *pcs, struct pon_pcs_state *state);
+ 	int (*pcs_get_fec_stats)(struct pon_pcs *pcs,
+ 				 struct pon_fec_stats *stats);
++	int (*pcs_get_bip_errors)(struct pon_pcs *pcs, u32 *errors);
+ };
+ 
+ /**
+@@ -102,5 +108,6 @@ void pon_pcs_change(struct pon_pcs *pcs, bool up);
+ int pon_dev_pcs_attach(struct pon_dev *pdev, struct pon_pcs *pcs);
+ void pon_dev_pcs_detach(struct pon_dev *pdev);
+ bool pon_dev_pcs_sync(struct pon_dev *pdev);
++int pon_dev_pcs_bip_errors(struct pon_dev *pdev, u32 *errors);
+ 
+ #endif /* __NET_PON_PCS_H */
+--- a/net/pon/pon_pcs.c
++++ b/net/pon/pon_pcs.c
+@@ -41,7 +41,9 @@
+  * The core owns the LODS alarm: every read of the level sets it, in the
+  * work and in pon_dev_pcs_sync(), which a MAC driver calls when it needs the
+  * level at once. The FEC counters of an attached PCS are what the core folds
+- * into its totals.
++ * into its totals. A PCS that counts the downstream BIP errors has the
++ * pcs_get_bip_errors op, which a MAC driver reads through
++ * pon_dev_pcs_bip_errors().
+  */
+ 
+ /**
+@@ -373,3 +375,29 @@ bool pon_dev_pcs_sync(struct pon_dev *pdev)
+ 	return pon_dev_pcs_read(pdev, &state);
+ }
+ EXPORT_SYMBOL_GPL(pon_dev_pcs_sync);
++
++/**
++ * pon_dev_pcs_bip_errors() - read the BIP error count of the attached PCS
++ * @pdev: PON device structure
++ * @errors: filled with the running total of the downstream BIP errors
++ *
++ * For a MAC driver that reports the errors of a BER interval to the OLT, as
++ * the REI message of ITU-T G.984.3 clause 9.2.4.8 does. The total wraps at
++ * 32 bits, so the driver reports the difference of two reads.
++ *
++ * Context: Called with @pdev->lock held. May sleep.
++ * Return: 0, -EOPNOTSUPP without a PCS or when the PCS counts no BIP errors,
++ * or the errno of the read.
++ */
++int pon_dev_pcs_bip_errors(struct pon_dev *pdev, u32 *errors)
++{
++	struct pon_pcs *pcs = pdev->pcs;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (!pcs || !pcs->ops->pcs_get_bip_errors)
++		return -EOPNOTSUPP;
++
++	return pcs->ops->pcs_get_bip_errors(pcs, errors);
++}
++EXPORT_SYMBOL_GPL(pon_dev_pcs_bip_errors);

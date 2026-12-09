@@ -1,0 +1,1657 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 16:23:25 +0100
+Subject: [PATCH] net: pon: test the GPON support
+
+Add the KUnit cases of the GPON mode. The fixture gains a device that
+lists the GPON and the XGS-PON mode and starts in the GPON mode.
+
+The new suite pon_gpon_ploam_msg covers the G.984.3 codec. It proves
+pon_gpon_ploam_crc() against the three messages that Annex A of ITU-T
+G.984.3 prints with their CRC octet: the Key_Switching_Time message of
+clause A.5 and the two messages of clause A.7.1. It parses the example
+messages of clauses A.6.3, A.6.4.1, A.6.4.4 and A.6.5.3 and builds the
+Acknowledge message of clause A.7.1 octet for octet. Every other
+message has a case for its layout, its field masks and its refusals.
+
+The new suite pon_state_gpon walks every edge against Table 10-1 of
+G.984.3, checks that the table follows a change of the mode and covers
+the LODS counters and the carrier on the edges O6 to O4 and O6 to O2.
+A case in pon_state checks that O6 to O4 counts nothing in another
+mode.
+
+The new suite pon_nl_gpon covers the Alloc-ID values of Table 5-2, the
+GEM port range in gem-new and in gem-map-new, the ten byte bound of
+the password and which mode decides that bound. A case in pon_nl
+checks that gem-map-new still refuses a GEM port below 1021 in another
+mode.
+
+A case of pon_nl_gpon checks that dev-set refuses another mode while a
+T-CONT, a GEM port or a mapper rule exists.
+
+No case needs a new KUnit hook.
+
+A case of pon_nl_gpon checks both ends of the GEM port range in the
+xg-pon mode. Another one checks that tcont-set refuses an alloc-id that
+another T-CONT holds.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/tests/Makefile         |   1 +
+ net/pon/tests/fixture.c        |  50 +-
+ net/pon/tests/gpon_ploam_msg.c | 829 +++++++++++++++++++++++++++++++++
+ net/pon/tests/nl.c             | 373 ++++++++++++++-
+ net/pon/tests/pon_test.h       |   2 +
+ net/pon/tests/state.c          | 227 ++++++++-
+ 6 files changed, 1474 insertions(+), 8 deletions(-)
+ create mode 100644 net/pon/tests/gpon_ploam_msg.c
+
+--- a/net/pon/tests/Makefile
++++ b/net/pon/tests/Makefile
+@@ -2,5 +2,6 @@
+ 
+ pon-tests-y += module.o fixture.o ploam_msg.o dev.o nl.o conduit.o gem.o state.o
+ pon-tests-y += omci.o pcs.o mapper.o
++pon-tests-y += gpon_ploam_msg.o
+ 
+ obj-$(CONFIG_PON_KUNIT_TEST) += pon-tests.o
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -30,6 +30,13 @@ const struct pon_dev_caps pon_test_caps = {
+ 	.max_gems	= 8,
+ };
+ 
++const struct pon_dev_caps pon_test_caps_gpon = {
++	.modes		= BIT(PON_MODE_GPON) | BIT(PON_MODE_XG_PON) |
++			  BIT(PON_MODE_XGS_PON),
++	.max_tconts	= 8,
++	.max_gems	= 8,
++};
++
+ const struct pon_dev_caps pon_test_caps_own_dma = {
+ 	.modes		= BIT(PON_MODE_XGS_PON),
+ 	.max_tconts	= 8,
+@@ -848,19 +855,22 @@ int pon_test_mac_node_add(struct kunit *test, struct device *dev,
+ }
+ 
+ /**
+- * pon_test_init_caps() - set up an XGS-PON test with given ops and caps
++ * pon_test_init_mode() - set up the test context and its PON device
+  * @test:	the test
+  * @ops:	the operations of the test MAC
+  * @caps:	the capabilities of the test MAC
++ * @mode:	the mode the PON device starts in
+  *
+  * Allocates the test context, registers a parent device that carries the
+  * software node of the test MAC, creates the PON data interface and the
+- * PON device in the XGS-PON mode and stores the context in @test->priv.
++ * PON device and stores the context in @test->priv.
+  *
+  * Return: 0, or a negative errno when a step fails.
+  */
+-int pon_test_init_caps(struct kunit *test, const struct pon_dev_ops *ops,
+-		       const struct pon_dev_caps *caps)
++static int pon_test_init_mode(struct kunit *test,
++			      const struct pon_dev_ops *ops,
++			      const struct pon_dev_caps *caps,
++			      enum pon_mode mode)
+ {
+ 	struct pon_test_ctx *ctx;
+ 	int err;
+@@ -885,8 +895,8 @@ int pon_test_init_caps(struct kunit *test, const struct pon_dev_ops *ops,
+ 	if (IS_ERR(ctx->netdev))
+ 		return PTR_ERR(ctx->netdev);
+ 
+-	ctx->pdev = pon_dev_create(ctx->netdev, ctx->parent, ops, caps,
+-				   PON_MODE_XGS_PON, ctx);
++	ctx->pdev = pon_dev_create(ctx->netdev, ctx->parent, ops, caps, mode,
++				   ctx);
+ 	if (IS_ERR(ctx->pdev)) {
+ 		pon_test_netdev_destroy(ctx->netdev);
+ 		return PTR_ERR(ctx->pdev);
+@@ -897,6 +907,34 @@ int pon_test_init_caps(struct kunit *test, const struct pon_dev_ops *ops,
+ 	return 0;
+ }
+ 
++/**
++ * pon_test_init_caps() - set up an XGS-PON test with given ops and caps
++ * @test:	the test
++ * @ops:	the operations of the test MAC
++ * @caps:	the capabilities of the test MAC
++ *
++ * Return: what pon_test_init_mode() answered.
++ */
++int pon_test_init_caps(struct kunit *test, const struct pon_dev_ops *ops,
++		       const struct pon_dev_caps *caps)
++{
++	return pon_test_init_mode(test, ops, caps, PON_MODE_XGS_PON);
++}
++
++/**
++ * pon_test_init_gpon() - set up a test with a PON device in the GPON mode
++ * @test:	the test
++ *
++ * The test MAC has every op and also supports XGS-PON.
++ *
++ * Return: what pon_test_init_mode() answered.
++ */
++int pon_test_init_gpon(struct kunit *test)
++{
++	return pon_test_init_mode(test, &pon_test_ops_full,
++				  &pon_test_caps_gpon, PON_MODE_GPON);
++}
++
+ /**
+  * pon_test_init_ops() - set up an XGS-PON test with given ops
+  * @test:	the test
+--- /dev/null
++++ b/net/pon/tests/gpon_ploam_msg.c
+@@ -0,0 +1,829 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <kunit/test.h>
++#include <linux/stddef.h>
++#include <linux/string.h>
++#include <linux/time.h>
++#include <net/pon/gpon_ploam_msg.h>
++
++#define T_PREFIX	3
++#define T_SUFFIX	2
++#define T_BUF		(T_PREFIX + PON_GPON_PLOAM_BODY_LEN + T_SUFFIX)
++#define T_OCTET(n)	(T_PREFIX + (n) - 1)
++#define T_DIRT		0xee
++#define T_ONU_ID	0x12
++#define T_CRC_OCTET	PON_GPON_PLOAM_BODY_LEN
++
++struct t_crc_vector {
++	const char *name;
++	u8 msg[PON_GPON_PLOAM_MSG_LEN];
++};
++
++struct t_up_empty {
++	const char *name;
++	u8 msg_id;
++};
++
++struct t_down_empty {
++	const char *name;
++	u8 msg_id;
++};
++
++static const u8 t_zero[PON_GPON_PLOAM_DATA_LEN];
++static const u8 t_dirt[T_BUF] = { [0 ... T_BUF - 1] = T_DIRT };
++
++static const u8 t_sn[PON_GPON_PLOAM_SN_LEN] = {
++	0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
++};
++
++static const struct t_crc_vector t_crc_vectors[] = {
++	{
++		.name = "A.5 Key_Switching_Time",
++		.msg = { 0x12, 0x13, 0x21, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00,
++			 0x00, 0x00, 0x00, 0xca },
++	}, {
++		.name = "A.7.1 Encrypted_Port-ID",
++		.msg = { 0x01, 0x08, 0x03, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
++			 0x00, 0x00, 0x00, 0x2a },
++	}, {
++		.name = "A.7.1 Acknowledge",
++		.msg = { 0x01, 0x09, 0x08, 0x01, 0x08, 0x03, 0x00, 0x10, 0x00,
++			 0x00, 0x00, 0x00, 0x46 },
++	},
++};
++
++static const struct t_up_empty t_up_empties[] = {
++	{ "Dying_Gasp", PON_GPON_PLOAM_UP_DYING_GASP },
++	{ "No message", PON_GPON_PLOAM_UP_NO_MESSAGE },
++	{ "Physical_Equipment_Error", PON_GPON_PLOAM_UP_PEE },
++};
++
++static const struct t_down_empty t_down_empties[] = {
++	{ "Deactivate_ONU-ID", PON_GPON_PLOAM_DOWN_DEACTIVATE },
++	{ "Request_Password", PON_GPON_PLOAM_DOWN_REQUEST_PASSWORD },
++	{ "No message", PON_GPON_PLOAM_DOWN_NO_MESSAGE },
++	{ "POPUP", PON_GPON_PLOAM_DOWN_POPUP },
++	{ "Request_Key", PON_GPON_PLOAM_DOWN_REQUEST_KEY },
++	{ "Physical_Equipment_Error", PON_GPON_PLOAM_DOWN_PEE },
++	{ "PON-ID", PON_GPON_PLOAM_DOWN_PON_ID },
++};
++
++/**
++ * t_crc_vector_desc() - name a parameter of t_crc_vectors
++ * @vector:	the parameter
++ * @desc:	filled in with its name
++ */
++static void t_crc_vector_desc(const struct t_crc_vector *vector, char *desc)
++{
++	strscpy(desc, vector->name, KUNIT_PARAM_DESC_SIZE);
++}
++
++/**
++ * t_up_empty_desc() - name a parameter of t_up_empties
++ * @empty:	the parameter
++ * @desc:	filled in with its name
++ */
++static void t_up_empty_desc(const struct t_up_empty *empty, char *desc)
++{
++	strscpy(desc, empty->name, KUNIT_PARAM_DESC_SIZE);
++}
++
++/**
++ * t_down_empty_desc() - name a parameter of t_down_empties
++ * @empty:	the parameter
++ * @desc:	filled in with its name
++ */
++static void t_down_empty_desc(const struct t_down_empty *empty, char *desc)
++{
++	strscpy(desc, empty->name, KUNIT_PARAM_DESC_SIZE);
++}
++
++KUNIT_ARRAY_PARAM(t_crc_vector, t_crc_vectors, t_crc_vector_desc);
++KUNIT_ARRAY_PARAM(t_up_empty, t_up_empties, t_up_empty_desc);
++KUNIT_ARRAY_PARAM(t_down_empty, t_down_empties, t_down_empty_desc);
++
++/**
++ * t_build() - build an upstream G-PON PLOAM message inside guard bytes
++ * @test:	the test
++ * @up:		the message
++ * @buf:	the buffer of T_BUF bytes, filled with T_DIRT around the body
++ *
++ * The build must fill the body alone and put the ONU-ID and the message ID
++ * in octets 1 and 2.
++ */
++static void t_build(struct kunit *test, const struct pon_gpon_ploam_up *up,
++		    u8 *buf)
++{
++	memset(buf, T_DIRT, T_BUF);
++	KUNIT_ASSERT_EQ(test,
++			pon_gpon_ploam_up_build(buf + T_PREFIX,
++						PON_GPON_PLOAM_BODY_LEN, up),
++			PON_GPON_PLOAM_BODY_LEN);
++	KUNIT_EXPECT_MEMEQ(test, buf, t_dirt, T_PREFIX);
++	KUNIT_EXPECT_MEMEQ(test, buf + T_PREFIX + PON_GPON_PLOAM_BODY_LEN,
++			   t_dirt, T_SUFFIX);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(1)], up->onu_id);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(2)], up->msg_id);
++}
++
++/**
++ * t_parse() - parse a downstream G-PON PLOAM message
++ * @test:	the test
++ * @onu_id:	the ONU-ID of the body
++ * @msg_id:	the message ID of the body
++ * @data:	the data octets of the body
++ * @len:	the number of data octets, at most PON_GPON_PLOAM_DATA_LEN
++ * @down:	filled with T_DIRT, then with the parsed message
++ *
++ * The parse must succeed and keep the ONU-ID and the message ID.
++ */
++static void t_parse(struct kunit *test, u8 onu_id, u8 msg_id, const u8 *data,
++		    size_t len, struct pon_gpon_ploam_down *down)
++{
++	u8 body[PON_GPON_PLOAM_BODY_LEN] = { onu_id, msg_id };
++
++	KUNIT_ASSERT_LE(test, len, PON_GPON_PLOAM_DATA_LEN);
++	memcpy(body + 2, data, len);
++	memset(down, T_DIRT, sizeof(*down));
++	KUNIT_ASSERT_EQ(test,
++			pon_gpon_ploam_down_parse(body, sizeof(body), down),
++			0);
++	KUNIT_EXPECT_EQ(test, down->onu_id, onu_id);
++	KUNIT_EXPECT_EQ(test, down->msg_id, msg_id);
++}
++
++static void pon_gpon_ploam_len_9_1_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_BODY_LEN, 12);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_MSG_LEN, 13);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_PASSWORD_LEN, 10);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_KEY_FRAGMENT_LEN *
++			      PON_GPON_PLOAM_KEY_FRAGMENTS,
++			PON_GPON_PLOAM_KEY_LEN);
++}
++
++static void pon_gpon_ploam_crc_annex_a_test(struct kunit *test)
++{
++	const struct t_crc_vector *vector = test->param_value;
++
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_crc(vector->msg),
++			vector->msg[T_CRC_OCTET]);
++}
++
++static void pon_gpon_ploam_crc_single_bit_test(struct kunit *test)
++{
++	u8 body[PON_GPON_PLOAM_BODY_LEN] = {};
++
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_crc(body), 0x00);
++	body[PON_GPON_PLOAM_BODY_LEN - 1] = 0x01;
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_crc(body), 0x07);
++	body[PON_GPON_PLOAM_BODY_LEN - 1] = 0x80;
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_crc(body), 0x89);
++}
++
++static void pon_gpon_ploam_ids_9_2_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_UPSTREAM_OVERHEAD, 1);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_ASSIGN_ONU_ID, 3);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_RANGING_TIME, 4);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_DEACTIVATE, 5);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_DISABLE_SN, 6);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_ENCRYPTED_PORT_ID, 8);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_REQUEST_PASSWORD, 9);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_ASSIGN_ALLOC_ID, 10);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_NO_MESSAGE, 11);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_POPUP, 12);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_REQUEST_KEY, 13);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_CONFIGURE_PORT_ID, 14);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_PEE, 15);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_CHANGE_POWER_LEVEL, 16);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_PST, 17);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_BER_INTERVAL, 18);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_KEY_SWITCHING_TIME, 19);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_EXTENDED_BURST_LENGTH, 20);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_PON_ID, 21);
++
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_SERIAL_NUMBER, 1);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_PASSWORD, 2);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_DYING_GASP, 3);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_NO_MESSAGE, 4);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_ENCRYPTION_KEY, 5);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_PEE, 6);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_PST, 7);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_REI, 8);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_ACKNOWLEDGE, 9);
++}
++
++static void pon_gpon_ploam_constants_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_ONU_ID_BROADCAST, 0xff);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_ONU_ID_UNASSIGNED, 0xff);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DISABLE_DENY_ONE, 0xff);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DISABLE_ALLOW_ALL, 0x0f);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DISABLE_ALLOW_ONE, 0x00);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_ALLOC_GEM, 1);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_ALLOC_DEALLOCATE, 255);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_TO1_MS, 10 * MSEC_PER_SEC);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_TO2_MS, 100);
++}
++
++static void pon_gpon_ploam_onu_id_table_5_1_test(struct kunit *test)
++{
++	KUNIT_EXPECT_TRUE(test, pon_gpon_ploam_onu_id_is_assignable(0));
++	KUNIT_EXPECT_TRUE(test, pon_gpon_ploam_onu_id_is_assignable(253));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_ploam_onu_id_is_assignable(254));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_ploam_onu_id_is_assignable(255));
++
++	KUNIT_EXPECT_TRUE(test, pon_gpon_ploam_onu_id_is_broadcast(255));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_ploam_onu_id_is_broadcast(254));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_ploam_onu_id_is_broadcast(0));
++}
++
++static void pon_gpon_alloc_assignable_table_5_2_test(struct kunit *test)
++{
++	KUNIT_EXPECT_FALSE(test, pon_gpon_alloc_is_assignable(0));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_alloc_is_assignable(253));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_alloc_is_assignable(254));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_alloc_is_assignable(255));
++	KUNIT_EXPECT_TRUE(test, pon_gpon_alloc_is_assignable(256));
++	KUNIT_EXPECT_TRUE(test, pon_gpon_alloc_is_assignable(4095));
++	KUNIT_EXPECT_FALSE(test, pon_gpon_alloc_is_assignable(4096));
++}
++
++static void pon_gpon_ploam_sn_build_a_6_4_3_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = PON_GPON_PLOAM_ONU_ID_UNASSIGNED,
++		.msg_id = PON_GPON_PLOAM_UP_SERIAL_NUMBER,
++		.sn.random_delay = 0xabc,
++		.sn.power = PON_GPON_PLOAM_SN_POWER_HIGH,
++	};
++	u8 buf[T_BUF];
++
++	memcpy(up.sn.sn, t_sn, sizeof(t_sn));
++	t_build(test, &up, buf);
++
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(1)], 0xff);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(2)], 0x01);
++	KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(3)], t_sn, sizeof(t_sn));
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(11)], 0xab);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(12)], 0xc6);
++}
++
++static void pon_gpon_ploam_sn_build_ranging_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = 1,
++		.msg_id = PON_GPON_PLOAM_UP_SERIAL_NUMBER,
++		.sn.power = PON_GPON_PLOAM_SN_POWER_LOW,
++	};
++	u8 buf[T_BUF];
++
++	t_build(test, &up, buf);
++
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(1)], 1);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(11)], 0x00);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(12)], 0x04);
++}
++
++static void pon_gpon_ploam_sn_build_delay_range_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = PON_GPON_PLOAM_ONU_ID_UNASSIGNED,
++		.msg_id = PON_GPON_PLOAM_UP_SERIAL_NUMBER,
++		.sn.random_delay = PON_GPON_PLOAM_RANDOM_DELAY_MAX + 1,
++	};
++	u8 buf[T_BUF];
++
++	memset(buf, T_DIRT, sizeof(buf));
++	KUNIT_EXPECT_EQ(test,
++			pon_gpon_ploam_up_build(buf + T_PREFIX,
++						PON_GPON_PLOAM_BODY_LEN, &up),
++			-ERANGE);
++	KUNIT_EXPECT_MEMEQ(test, buf, t_dirt, sizeof(buf));
++
++	up.sn.random_delay = PON_GPON_PLOAM_RANDOM_DELAY_MAX;
++	t_build(test, &up, buf);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(11)], 0xff);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(12)], 0xf4);
++}
++
++static void pon_gpon_ploam_sn_build_power_mask_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = PON_GPON_PLOAM_ONU_ID_UNASSIGNED,
++		.msg_id = PON_GPON_PLOAM_UP_SERIAL_NUMBER,
++		.sn.power = 0xfd,
++	};
++	u8 buf[T_BUF];
++
++	t_build(test, &up, buf);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(11)], 0x00);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(12)], 0x05);
++}
++
++static void pon_gpon_ploam_password_build_test(struct kunit *test)
++{
++	static const u8 password[PON_GPON_PLOAM_PASSWORD_LEN] = {
++		0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
++	};
++	struct pon_gpon_ploam_up up = {
++		.onu_id = T_ONU_ID,
++		.msg_id = PON_GPON_PLOAM_UP_PASSWORD,
++	};
++	u8 buf[T_BUF];
++
++	memcpy(up.password.password, password, sizeof(password));
++	t_build(test, &up, buf);
++
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(2)], 0x02);
++	KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(3)], password, sizeof(password));
++}
++
++static void pon_gpon_ploam_empty_build_test(struct kunit *test)
++{
++	const struct t_up_empty *empty = test->param_value;
++	struct pon_gpon_ploam_up up = {
++		.onu_id = T_ONU_ID,
++		.msg_id = empty->msg_id,
++	};
++	u8 buf[T_BUF];
++
++	memset(&up.ack, T_DIRT, sizeof(up.ack));
++	t_build(test, &up, buf);
++	KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(3)], t_zero, sizeof(t_zero));
++}
++
++static void pon_gpon_ploam_key_build_test(struct kunit *test)
++{
++	static const u8 key[PON_GPON_PLOAM_KEY_LEN] = {
++		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
++		0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
++	};
++	struct pon_gpon_ploam_up up = {
++		.onu_id = T_ONU_ID,
++		.msg_id = PON_GPON_PLOAM_UP_ENCRYPTION_KEY,
++		.key.key_index = 0x5a,
++	};
++	u8 buf[T_BUF];
++	u8 frag;
++
++	for (frag = PON_GPON_PLOAM_KEY_FRAG_FIRST;
++	     frag < PON_GPON_PLOAM_KEY_FRAGMENTS; frag++) {
++		const u8 *part = key + frag * PON_GPON_PLOAM_KEY_FRAGMENT_LEN;
++
++		up.key.frag_index = frag;
++		memcpy(up.key.fragment, part, PON_GPON_PLOAM_KEY_FRAGMENT_LEN);
++		t_build(test, &up, buf);
++
++		KUNIT_EXPECT_EQ(test, buf[T_OCTET(2)], 0x05);
++		KUNIT_EXPECT_EQ(test, buf[T_OCTET(3)], 0x5a);
++		KUNIT_EXPECT_EQ(test, buf[T_OCTET(4)], frag);
++		KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(5)], part,
++				   PON_GPON_PLOAM_KEY_FRAGMENT_LEN);
++	}
++}
++
++static void pon_gpon_ploam_pst_build_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = T_ONU_ID,
++		.msg_id = PON_GPON_PLOAM_UP_PST,
++		.pst = { .line = 1, .k1 = 0xa1, .k2 = 0xb2 },
++	};
++	u8 buf[T_BUF];
++
++	t_build(test, &up, buf);
++
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(2)], 0x07);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(3)], 1);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(4)], 0xa1);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(5)], 0xb2);
++	KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(6)], t_zero, 12 - 6 + 1);
++}
++
++static void pon_gpon_ploam_rei_build_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = T_ONU_ID,
++		.msg_id = PON_GPON_PLOAM_UP_REI,
++		.rei = { .errors = 0x01020304, .seq = 0x1e },
++	};
++	u8 buf[T_BUF];
++
++	t_build(test, &up, buf);
++
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(2)], 0x08);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(3)], 0x01);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(4)], 0x02);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(5)], 0x03);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(6)], 0x04);
++	KUNIT_EXPECT_EQ(test, buf[T_OCTET(7)], 0x0e);
++	KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(8)], t_zero, 12 - 8 + 1);
++}
++
++static void pon_gpon_ploam_ack_build_a_7_1_test(struct kunit *test)
++{
++	const u8 *down = t_crc_vectors[1].msg;
++	const u8 *ack = t_crc_vectors[2].msg;
++	struct pon_gpon_ploam_up up = {
++		.onu_id = 0x01,
++		.msg_id = PON_GPON_PLOAM_UP_ACKNOWLEDGE,
++	};
++	u8 buf[T_BUF];
++
++	memcpy(up.ack.down, down, sizeof(up.ack.down));
++	t_build(test, &up, buf);
++
++	KUNIT_EXPECT_MEMEQ(test, &buf[T_OCTET(1)], ack,
++			   PON_GPON_PLOAM_BODY_LEN);
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_crc(&buf[T_OCTET(1)]),
++			ack[T_CRC_OCTET]);
++}
++
++static void pon_gpon_ploam_build_refusal_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_up up = {
++		.onu_id = T_ONU_ID,
++		.msg_id = PON_GPON_PLOAM_UP_NO_MESSAGE,
++	};
++	size_t len = PON_GPON_PLOAM_BODY_LEN - 1;
++	u8 buf[T_BUF];
++
++	memset(buf, T_DIRT, sizeof(buf));
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_up_build(buf, len, &up), -ENOSPC);
++
++	up.msg_id = 0;
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_up_build(buf, sizeof(buf), &up),
++			-EINVAL);
++	up.msg_id = PON_GPON_PLOAM_UP_ACKNOWLEDGE + 1;
++	KUNIT_EXPECT_EQ(test, pon_gpon_ploam_up_build(buf, sizeof(buf), &up),
++			-EINVAL);
++	KUNIT_EXPECT_MEMEQ(test, buf, t_dirt, sizeof(buf));
++}
++
++static void pon_gpon_ploam_down_short_test(struct kunit *test)
++{
++	u8 body[PON_GPON_PLOAM_BODY_LEN] = {
++		T_ONU_ID, PON_GPON_PLOAM_DOWN_POPUP,
++	};
++	struct pon_gpon_ploam_down down;
++	struct pon_gpon_ploam_down dirt;
++
++	memset(&down, T_DIRT, sizeof(down));
++	memset(&dirt, T_DIRT, sizeof(dirt));
++	KUNIT_EXPECT_EQ(test,
++			pon_gpon_ploam_down_parse(body, sizeof(body) - 1,
++						  &down),
++			-ENOSPC);
++	KUNIT_EXPECT_MEMEQ(test, &down, &dirt, sizeof(down));
++}
++
++static void pon_gpon_ploam_down_refusal_test(struct kunit *test)
++{
++	static const u8 ids[] = {
++		0x00, 0x02, 0x07,
++		PON_GPON_PLOAM_DOWN_PON_ID + 1, 0xff,
++	};
++	u8 body[PON_GPON_PLOAM_BODY_LEN] = { T_ONU_ID };
++	struct pon_gpon_ploam_down down;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ids); i++) {
++		body[1] = ids[i];
++		memset(&down, T_DIRT, sizeof(down));
++		KUNIT_EXPECT_EQ_MSG(test,
++				    pon_gpon_ploam_down_parse(body,
++							      sizeof(body),
++							      &down),
++				    -EOPNOTSUPP, "id 0x%02x", ids[i]);
++		KUNIT_EXPECT_EQ(test, down.onu_id, T_ONU_ID);
++		KUNIT_EXPECT_EQ(test, down.msg_id, ids[i]);
++	}
++}
++
++static void pon_gpon_ploam_down_empty_test(struct kunit *test)
++{
++	const struct t_down_empty *empty = test->param_value;
++	size_t data = offsetof(struct pon_gpon_ploam_down, overhead);
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST, empty->msg_id, t_zero,
++		0, &down);
++	KUNIT_EXPECT_NULL(test, memchr_inv((u8 *)&down + data, 0,
++					   sizeof(down) - data));
++}
++
++static void pon_gpon_ploam_down_overhead_a_6_3_test(struct kunit *test)
++{
++	static const u8 data[] = {
++		32, 8, 8, 0xaa, 0xab, 0x59, 0x83, 0x00, 0x00, 0x00,
++	};
++	static const u8 delimiter[] = { 0xab, 0x59, 0x83 };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++		PON_GPON_PLOAM_DOWN_UPSTREAM_OVERHEAD, data, sizeof(data),
++		&down);
++
++	KUNIT_EXPECT_EQ(test, down.overhead.guard_bits, 32);
++	KUNIT_EXPECT_EQ(test, down.overhead.type1_bits, 8);
++	KUNIT_EXPECT_EQ(test, down.overhead.type2_bits, 8);
++	KUNIT_EXPECT_EQ(test, down.overhead.type3_pattern, 0xaa);
++	KUNIT_EXPECT_MEMEQ(test, down.overhead.delimiter, delimiter,
++			   sizeof(delimiter));
++	KUNIT_EXPECT_FALSE(test, down.overhead.use_delay);
++	KUNIT_EXPECT_FALSE(test, down.overhead.sn_mask);
++	KUNIT_EXPECT_EQ(test, down.overhead.extra_sn, 0);
++	KUNIT_EXPECT_EQ(test, down.overhead.power,
++			PON_GPON_PLOAM_OVERHEAD_POWER_NORMAL);
++	KUNIT_EXPECT_EQ(test, down.overhead.preassigned_delay, 0);
++}
++
++static void pon_gpon_ploam_down_overhead_flags_test(struct kunit *test)
++{
++	u8 data[PON_GPON_PLOAM_DATA_LEN] = {
++		[7] = 0xe6, [8] = 0x12, [9] = 0x34,
++	};
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++		PON_GPON_PLOAM_DOWN_UPSTREAM_OVERHEAD, data, sizeof(data),
++		&down);
++	KUNIT_EXPECT_TRUE(test, down.overhead.use_delay);
++	KUNIT_EXPECT_FALSE(test, down.overhead.sn_mask);
++	KUNIT_EXPECT_EQ(test, down.overhead.extra_sn, 1);
++	KUNIT_EXPECT_EQ(test, down.overhead.power,
++			PON_GPON_PLOAM_OVERHEAD_POWER_MINUS_6DB);
++	KUNIT_EXPECT_EQ(test, down.overhead.preassigned_delay, 0x1234);
++
++	data[7] = 0x1d;
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++		PON_GPON_PLOAM_DOWN_UPSTREAM_OVERHEAD, data, sizeof(data),
++		&down);
++	KUNIT_EXPECT_FALSE(test, down.overhead.use_delay);
++	KUNIT_EXPECT_TRUE(test, down.overhead.sn_mask);
++	KUNIT_EXPECT_EQ(test, down.overhead.extra_sn, 3);
++	KUNIT_EXPECT_EQ(test, down.overhead.power,
++			PON_GPON_PLOAM_OVERHEAD_POWER_MINUS_3DB);
++}
++
++static void pon_gpon_ploam_down_assign_onu_id_a_6_4_4_test(struct kunit *test)
++{
++	static const u8 data[] = {
++		0x01, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x00,
++	};
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++		PON_GPON_PLOAM_DOWN_ASSIGN_ONU_ID, data, sizeof(data), &down);
++
++	KUNIT_EXPECT_EQ(test, down.assign_onu_id.onu_id, 0x01);
++	KUNIT_EXPECT_MEMEQ(test, down.assign_onu_id.sn, t_sn, sizeof(t_sn));
++}
++
++static void pon_gpon_ploam_down_ranging_time_a_6_5_3_test(struct kunit *test)
++{
++	u8 data[] = { 0x00, 0x11, 0x22, 0x33, 0x44 };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, 0x01, PON_GPON_PLOAM_DOWN_RANGING_TIME, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.ranging_time.eqd, 0x11223344);
++	KUNIT_EXPECT_FALSE(test, down.ranging_time.protection);
++
++	data[0] = 0xff;
++	t_parse(test, 0x01, PON_GPON_PLOAM_DOWN_RANGING_TIME, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_TRUE(test, down.ranging_time.protection);
++
++	data[0] = 0xfe;
++	t_parse(test, 0x01, PON_GPON_PLOAM_DOWN_RANGING_TIME, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_FALSE(test, down.ranging_time.protection);
++}
++
++static void pon_gpon_ploam_down_disable_sn_test(struct kunit *test)
++{
++	static const u8 codes[] = {
++		PON_GPON_PLOAM_DISABLE_DENY_ONE,
++		PON_GPON_PLOAM_DISABLE_ALLOW_ALL,
++		PON_GPON_PLOAM_DISABLE_ALLOW_ONE,
++		0x5a,
++	};
++	u8 data[1 + PON_GPON_PLOAM_SN_LEN];
++	struct pon_gpon_ploam_down down;
++	unsigned int i;
++
++	memcpy(data + 1, t_sn, sizeof(t_sn));
++	for (i = 0; i < ARRAY_SIZE(codes); i++) {
++		data[0] = codes[i];
++		t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++			PON_GPON_PLOAM_DOWN_DISABLE_SN, data, sizeof(data),
++			&down);
++		KUNIT_EXPECT_EQ(test, down.disable_sn.code, codes[i]);
++		KUNIT_EXPECT_MEMEQ(test, down.disable_sn.sn, t_sn,
++				   sizeof(t_sn));
++	}
++}
++
++static void pon_gpon_ploam_down_encrypted_port_id_a_7_1_test(struct kunit *test)
++{
++	const u8 *msg = t_crc_vectors[1].msg;
++	u8 data[] = { 0x03, 0xab, 0xcf };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, msg[0], msg[1], msg + 2, PON_GPON_PLOAM_DATA_LEN, &down);
++	KUNIT_EXPECT_EQ(test, down.msg_id,
++			PON_GPON_PLOAM_DOWN_ENCRYPTED_PORT_ID);
++	KUNIT_EXPECT_TRUE(test, down.encrypted_port_id.encrypted);
++	KUNIT_EXPECT_TRUE(test, down.encrypted_port_id.valid);
++	KUNIT_EXPECT_EQ(test, down.encrypted_port_id.port_id, 0x001);
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_ENCRYPTED_PORT_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.encrypted_port_id.port_id, 0xabc);
++
++	data[0] = 0xfe;
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_ENCRYPTED_PORT_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_FALSE(test, down.encrypted_port_id.encrypted);
++	KUNIT_EXPECT_TRUE(test, down.encrypted_port_id.valid);
++
++	data[0] = 0xfd;
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_ENCRYPTED_PORT_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_TRUE(test, down.encrypted_port_id.encrypted);
++	KUNIT_EXPECT_FALSE(test, down.encrypted_port_id.valid);
++}
++
++static void pon_gpon_ploam_down_assign_alloc_id_test(struct kunit *test)
++{
++	u8 data[] = { 0x12, 0x3f, PON_GPON_PLOAM_ALLOC_GEM };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_ASSIGN_ALLOC_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.assign_alloc_id.alloc_id, 0x123);
++	KUNIT_EXPECT_EQ(test, down.assign_alloc_id.type,
++			PON_GPON_PLOAM_ALLOC_GEM);
++
++	data[0] = 0xff;
++	data[1] = 0xf0;
++	data[2] = PON_GPON_PLOAM_ALLOC_DEALLOCATE;
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_ASSIGN_ALLOC_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.assign_alloc_id.alloc_id,
++			PON_GPON_ALLOC_ID_MAX);
++	KUNIT_EXPECT_EQ(test, down.assign_alloc_id.type,
++			PON_GPON_PLOAM_ALLOC_DEALLOCATE);
++}
++
++static void pon_gpon_ploam_down_configure_port_id_test(struct kunit *test)
++{
++	u8 data[] = { 0x01, 0x7f, 0xef };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_CONFIGURE_PORT_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_TRUE(test, down.configure_port_id.activate);
++	KUNIT_EXPECT_EQ(test, down.configure_port_id.port_id, 0x7fe);
++
++	data[0] = 0xfe;
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_CONFIGURE_PORT_ID, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_FALSE(test, down.configure_port_id.activate);
++}
++
++static void pon_gpon_ploam_down_power_level_test(struct kunit *test)
++{
++	u8 data[] = { 0xfc | PON_GPON_PLOAM_POWER_INCREASE };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_CHANGE_POWER_LEVEL, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.power_level.change,
++			PON_GPON_PLOAM_POWER_INCREASE);
++
++	data[0] = PON_GPON_PLOAM_POWER_DECREASE;
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_CHANGE_POWER_LEVEL, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.power_level.change,
++			PON_GPON_PLOAM_POWER_DECREASE);
++}
++
++static void pon_gpon_ploam_down_pst_test(struct kunit *test)
++{
++	static const u8 data[] = { 0x01, 0xa1, 0xb2 };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_PST, data, sizeof(data),
++		&down);
++	KUNIT_EXPECT_EQ(test, down.pst.line, 1);
++	KUNIT_EXPECT_EQ(test, down.pst.k1, 0xa1);
++	KUNIT_EXPECT_EQ(test, down.pst.k2, 0xb2);
++}
++
++static void pon_gpon_ploam_down_ber_interval_test(struct kunit *test)
++{
++	static const u8 data[] = { 0x01, 0x02, 0x03, 0x04 };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_BER_INTERVAL, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.ber_interval.interval, 0x01020304);
++}
++
++static void pon_gpon_ploam_down_key_switching_time_a_5_test(struct kunit *test)
++{
++	static const u8 data[] = { 0xff, 0xff, 0xff, 0xff };
++	const u8 *msg = t_crc_vectors[0].msg;
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, msg[0], msg[1], msg + 2, PON_GPON_PLOAM_DATA_LEN, &down);
++	KUNIT_EXPECT_EQ(test, down.onu_id, 0x12);
++	KUNIT_EXPECT_EQ(test, down.msg_id,
++			PON_GPON_PLOAM_DOWN_KEY_SWITCHING_TIME);
++	KUNIT_EXPECT_EQ(test, down.key_switching_time.superframe, 0x21010500);
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_KEY_SWITCHING_TIME, data,
++		sizeof(data), &down);
++	KUNIT_EXPECT_EQ(test, down.key_switching_time.superframe,
++			PON_GPON_PLOAM_SUPERFRAME_MAX);
++}
++
++static void pon_gpon_ploam_down_burst_length_a_6_4_1_test(struct kunit *test)
++{
++	static const u8 data[] = { 119, 3 };
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++		PON_GPON_PLOAM_DOWN_EXTENDED_BURST_LENGTH, data, sizeof(data),
++		&down);
++	KUNIT_EXPECT_EQ(test, down.burst_length.preranged_bytes, 119);
++	KUNIT_EXPECT_EQ(test, down.burst_length.ranged_bytes, 3);
++}
++
++static void pon_gpon_ploam_down_popup_destination_test(struct kunit *test)
++{
++	struct pon_gpon_ploam_down down;
++
++	t_parse(test, PON_GPON_PLOAM_ONU_ID_BROADCAST,
++		PON_GPON_PLOAM_DOWN_POPUP, t_zero, 0, &down);
++	KUNIT_EXPECT_TRUE(test,
++			  pon_gpon_ploam_onu_id_is_broadcast(down.onu_id));
++
++	t_parse(test, T_ONU_ID, PON_GPON_PLOAM_DOWN_POPUP, t_zero, 0, &down);
++	KUNIT_EXPECT_FALSE(test,
++			   pon_gpon_ploam_onu_id_is_broadcast(down.onu_id));
++}
++
++static struct kunit_case pon_gpon_ploam_msg_test_cases[] = {
++	KUNIT_CASE(pon_gpon_ploam_len_9_1_test),
++	KUNIT_CASE_PARAM(pon_gpon_ploam_crc_annex_a_test,
++			 t_crc_vector_gen_params),
++	KUNIT_CASE(pon_gpon_ploam_crc_single_bit_test),
++	KUNIT_CASE(pon_gpon_ploam_ids_9_2_test),
++	KUNIT_CASE(pon_gpon_ploam_constants_test),
++	KUNIT_CASE(pon_gpon_ploam_onu_id_table_5_1_test),
++	KUNIT_CASE(pon_gpon_alloc_assignable_table_5_2_test),
++	KUNIT_CASE(pon_gpon_ploam_sn_build_a_6_4_3_test),
++	KUNIT_CASE(pon_gpon_ploam_sn_build_ranging_test),
++	KUNIT_CASE(pon_gpon_ploam_sn_build_delay_range_test),
++	KUNIT_CASE(pon_gpon_ploam_sn_build_power_mask_test),
++	KUNIT_CASE(pon_gpon_ploam_password_build_test),
++	KUNIT_CASE_PARAM(pon_gpon_ploam_empty_build_test,
++			 t_up_empty_gen_params),
++	KUNIT_CASE(pon_gpon_ploam_key_build_test),
++	KUNIT_CASE(pon_gpon_ploam_pst_build_test),
++	KUNIT_CASE(pon_gpon_ploam_rei_build_test),
++	KUNIT_CASE(pon_gpon_ploam_ack_build_a_7_1_test),
++	KUNIT_CASE(pon_gpon_ploam_build_refusal_test),
++	KUNIT_CASE(pon_gpon_ploam_down_short_test),
++	KUNIT_CASE(pon_gpon_ploam_down_refusal_test),
++	KUNIT_CASE_PARAM(pon_gpon_ploam_down_empty_test,
++			 t_down_empty_gen_params),
++	KUNIT_CASE(pon_gpon_ploam_down_overhead_a_6_3_test),
++	KUNIT_CASE(pon_gpon_ploam_down_overhead_flags_test),
++	KUNIT_CASE(pon_gpon_ploam_down_assign_onu_id_a_6_4_4_test),
++	KUNIT_CASE(pon_gpon_ploam_down_ranging_time_a_6_5_3_test),
++	KUNIT_CASE(pon_gpon_ploam_down_disable_sn_test),
++	KUNIT_CASE(pon_gpon_ploam_down_encrypted_port_id_a_7_1_test),
++	KUNIT_CASE(pon_gpon_ploam_down_assign_alloc_id_test),
++	KUNIT_CASE(pon_gpon_ploam_down_configure_port_id_test),
++	KUNIT_CASE(pon_gpon_ploam_down_power_level_test),
++	KUNIT_CASE(pon_gpon_ploam_down_pst_test),
++	KUNIT_CASE(pon_gpon_ploam_down_ber_interval_test),
++	KUNIT_CASE(pon_gpon_ploam_down_key_switching_time_a_5_test),
++	KUNIT_CASE(pon_gpon_ploam_down_burst_length_a_6_4_1_test),
++	KUNIT_CASE(pon_gpon_ploam_down_popup_destination_test),
++	{}
++};
++
++static struct kunit_suite pon_gpon_ploam_msg_test_suite = {
++	.name = "pon_gpon_ploam_msg",
++	.test_cases = pon_gpon_ploam_msg_test_cases,
++};
++
++kunit_test_suite(pon_gpon_ploam_msg_test_suite);
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -48,6 +48,9 @@
+ #define T_DEV_IDS		(U16_MAX + 1)
+ #define T_PBITS_ALL		((u8)GENMASK(PON_MAP_PBITS - 1, 0))
+ #define T_EVENT_UNKNOWN		(PON_EVENT_TYPE_TCONT_DEALLOC + 1)
++#define T_GPON_PASSWORD		"0123456789"
++#define T_GPON_PASSWORD_LONG	"0123456789a"
++#define T_GPON_GEM_ID_XGS_OMCC	1020
+ 
+ /**
+  * pon_nl_test_init() - set up a test with every op and a netlink socket
+@@ -1056,6 +1059,20 @@ static void pon_nl_tcont_set_sn_grant_test(struct kunit *test)
+ 			0);
+ }
+ 
++static void pon_nl_gpon_tcont_set_alloc_taken_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	u32 alloc_id;
++
++	KUNIT_ASSERT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
++			0);
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_OTHER_TCONT_INDEX,
++					  T_TCONT_ALLOC_ID), -EEXIST);
++	KUNIT_EXPECT_EQ(test, ctx->tcont_sets, 1);
++	KUNIT_EXPECT_EQ(test, t_tcont_get(ctx, T_OTHER_TCONT_INDEX, &alloc_id),
++			-ENOENT);
++}
++
+ static void pon_nl_tcont_set_alloc_shared_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3697,6 +3714,352 @@ static void pon_nl_gem_map_dump_resume_test(struct kunit *test)
+ 		KUNIT_EXPECT_EQ(test, seen[mapper], T_PBITS_ALL);
+ }
+ 
++/**
++ * pon_nl_gpon_test_init() - set up a GPON test with a netlink socket
++ * @test:	the test
++ *
++ * Return: 0, or the error of pon_test_init_gpon() or pon_test_nl_open().
++ */
++static int pon_nl_gpon_test_init(struct kunit *test)
++{
++	int err;
++
++	err = pon_test_init_gpon(test);
++	if (err)
++		return err;
++
++	return pon_test_nl_open(test);
++}
++
++/**
++ * t_mode() - read the mode of the test device
++ * @ctx:	the test context
++ *
++ * Context: Takes @ctx->pdev->lock.
++ * Return: the mode.
++ */
++static enum pon_mode t_mode(struct pon_test_ctx *ctx)
++{
++	enum pon_mode mode;
++
++	mutex_lock(&ctx->pdev->lock);
++	mode = ctx->pdev->mode;
++	mutex_unlock(&ctx->pdev->lock);
++
++	return mode;
++}
++
++/**
++ * t_dev_set_mode_reg_id() - send dev-set with a mode and a registration id
++ * @ctx:	the test context
++ * @mode:	the mode, or T_UNSET
++ * @reg_id:	the registration id
++ *
++ * Return: what t_request() answered.
++ */
++static int t_dev_set_mode_reg_id(struct pon_test_ctx *ctx, u32 mode,
++				 const char *reg_id)
++{
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_DEV_SET);
++
++	t_put_opt(ctx, skb, PON_A_DEV_MODE, mode);
++	t_put_str(ctx, skb, PON_A_DEV_REGISTRATION_ID, reg_id);
++
++	return t_request(ctx, skb);
++}
++
++static void pon_nl_gpon_tcont_set_alloc_id_table_5_2_test(struct kunit *test)
++{
++	static const u32 legal[] = {
++		0,
++		PON_GPON_ALLOC_ID_DEFAULT_MAX,
++		PON_GPON_ALLOC_ID_ASSIGNABLE_MIN,
++		PON_PLOAM_ALLOC_ID_SN_GRANT_MIN,
++		PON_PLOAM_ALLOC_ID_SN_GRANT_2G5,
++		PON_GPON_ALLOC_ID_MAX,
++	};
++	struct pon_test_ctx *ctx = test->priv;
++	unsigned int i, sets;
++	u32 alloc_id;
++
++	for (i = 0; i < ARRAY_SIZE(legal); i++) {
++		KUNIT_EXPECT_EQ_MSG(test,
++				    t_tcont_set(ctx, T_TCONT_INDEX, legal[i]),
++				    0, "alloc-id %u", legal[i]);
++		KUNIT_EXPECT_EQ(test,
++				t_tcont_get(ctx, T_TCONT_INDEX, &alloc_id), 0);
++		KUNIT_EXPECT_EQ(test, alloc_id, legal[i]);
++	}
++
++	sets = ctx->tcont_sets;
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_GPON_ALLOC_ID_SN_REQUEST),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_GPON_ALLOC_ID_UNASSIGNED),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_GPON_ALLOC_ID_MAX + 1), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_PLOAM_ALLOC_ID_MAX), -ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->tcont_sets, sets);
++	KUNIT_EXPECT_EQ(test, t_tcont_get(ctx, T_TCONT_INDEX, &alloc_id), 0);
++	KUNIT_EXPECT_EQ(test, alloc_id, PON_GPON_ALLOC_ID_MAX);
++}
++
++static void pon_nl_gpon_gem_new_id_range_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN - 1),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MAX + 1),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GEM_PORT_ID_ASSIGNABLE_MAX),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN),
++			0);
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, T_GPON_GEM_ID_XGS_OMCC), 0);
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MAX),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 3);
++}
++
++static void pon_nl_gpon_gem_map_id_range_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GPON_GEM_PORT_ID_MAX + 1, T_PBIT),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, t_map_count(ctx, NULL), 0);
++
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT),
++			PON_GPON_GEM_PORT_ID_MIN);
++}
++
++static void pon_nl_gem_map_id_not_gpon_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GEM_PORT_ID_ASSIGNABLE_MIN - 1,
++					 T_PBIT), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_map_count(ctx, NULL), 0);
++}
++
++static void pon_nl_gpon_dev_set_password_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	size_t len = strlen(T_GPON_PASSWORD);
++
++	KUNIT_ASSERT_EQ(test, len, PON_GPON_PLOAM_PASSWORD_LEN);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, T_UNSET,
++						    T_GPON_PASSWORD_LONG),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->identities, 0);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, T_UNSET,
++						    T_GPON_PASSWORD), 0);
++	KUNIT_EXPECT_EQ(test, ctx->identities, 1);
++	KUNIT_EXPECT_TRUE(test, ctx->identity.reg_id_set);
++	KUNIT_EXPECT_MEMEQ(test, ctx->identity.reg_id, T_GPON_PASSWORD, len);
++	KUNIT_EXPECT_NULL(test, memchr_inv(ctx->identity.reg_id + len, 0,
++					   PON_REG_ID_LEN - len));
++}
++
++static void pon_nl_gpon_dev_set_password_pad_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	size_t len = strlen(T_REG_ID);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, T_UNSET, T_REG_ID),
++			0);
++	KUNIT_EXPECT_MEMEQ(test, ctx->identity.reg_id, T_REG_ID, len);
++	KUNIT_EXPECT_NULL(test, memchr_inv(ctx->identity.reg_id + len, 0,
++					   PON_REG_ID_LEN - len));
++}
++
++static void pon_nl_gpon_dev_set_password_mode_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_XGS_PON,
++						    T_GPON_PASSWORD_LONG), 0);
++	KUNIT_EXPECT_EQ(test, t_mode(ctx), PON_MODE_XGS_PON);
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, T_UNSET,
++						    T_GPON_PASSWORD_LONG), 0);
++	KUNIT_EXPECT_EQ(test, ctx->identities, 2);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_GPON,
++						    T_GPON_PASSWORD_LONG),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->identities, 2);
++	KUNIT_EXPECT_EQ(test, t_mode(ctx), PON_MODE_XGS_PON);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_GPON,
++						    T_GPON_PASSWORD), 0);
++	KUNIT_EXPECT_EQ(test, t_mode(ctx), PON_MODE_GPON);
++}
++
++static void pon_nl_gpon_mode_change_ranges_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct sk_buff *skb;
++
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_GPON_ALLOC_ID_SN_REQUEST),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN),
++			0);
++	KUNIT_EXPECT_EQ(test, t_gem_del(ctx, PON_GPON_GEM_PORT_ID_MIN), 0);
++
++	skb = t_msg(ctx, PON_CMD_DEV_SET);
++	t_put_u32(ctx, skb, PON_A_DEV_MODE, PON_MODE_XGS_PON);
++	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
++
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_GPON_ALLOC_ID_SN_REQUEST), 0);
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX,
++					  PON_PLOAM_ALLOC_ID_SN_GRANT_MIN),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN + 1),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GEM_PORT_ID_ASSIGNABLE_MIN),
++			0);
++}
++
++static void pon_nl_xg_pon_gem_id_range_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct sk_buff *skb;
++
++	skb = t_msg(ctx, PON_CMD_DEV_SET);
++	t_put_u32(ctx, skb, PON_A_DEV_MODE, PON_MODE_XG_PON);
++	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
++
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GEM_PORT_ID_ASSIGNABLE_MIN),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GEM_PORT_ID_XG_PON_MIN - 1),
++			-ERANGE);
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GEM_PORT_ID_XG_PON_MIN - 1,
++					 T_PBIT), -ERANGE);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
++
++	KUNIT_EXPECT_EQ(test, t_gem_new_down(ctx, PON_GEM_PORT_ID_XG_PON_MIN),
++			0);
++	KUNIT_EXPECT_EQ(test,
++			t_gem_new_down(ctx, PON_GEM_PORT_ID_ASSIGNABLE_MAX), 0);
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GEM_PORT_ID_XG_PON_MIN, T_PBIT),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 2);
++}
++
++/**
++ * t_mode_change_expect() - check a change to XGS-PON with a password
++ * @test:	the test
++ * @err:	the expected answer of the request
++ *
++ * On success the mode must be XGS-PON and the driver must have got the
++ * identity. On failure both must stay as they were.
++ */
++static void t_mode_change_expect(struct kunit *test, int err)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	unsigned int identities = ctx->identities;
++	u32 mode = ctx->pdev->mode;
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_XGS_PON,
++						    T_GPON_PASSWORD), err);
++	KUNIT_EXPECT_EQ(test, ctx->pdev->mode, err ? mode : PON_MODE_XGS_PON);
++	KUNIT_EXPECT_EQ(test, ctx->identities, identities + !err);
++}
++
++static void pon_nl_mode_change_tcont_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
++			0);
++	t_mode_change_expect(test, -EBUSY);
++
++	KUNIT_ASSERT_EQ(test, t_tcont_del(ctx, T_TCONT_INDEX), 0);
++	t_mode_change_expect(test, 0);
++}
++
++static void pon_nl_mode_change_gem_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN), 0);
++	t_mode_change_expect(test, -EBUSY);
++
++	KUNIT_ASSERT_EQ(test, t_gem_del(ctx, PON_GPON_GEM_PORT_ID_MIN), 0);
++	t_mode_change_expect(test, 0);
++}
++
++static void pon_nl_mode_change_gem_map_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT), 0);
++	t_mode_change_expect(test, -EBUSY);
++
++	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_DEL,
++					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT), 0);
++	t_mode_change_expect(test, 0);
++}
++
++static void pon_nl_mode_same_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
++			0);
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN), 0);
++	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT), 0);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_GPON,
++						    T_GPON_PASSWORD), 0);
++	KUNIT_EXPECT_EQ(test, ctx->identities, 1);
++}
++
++static struct kunit_case pon_nl_gpon_test_cases[] = {
++	KUNIT_CASE(pon_nl_gpon_tcont_set_alloc_id_table_5_2_test),
++	KUNIT_CASE(pon_nl_gpon_tcont_set_alloc_taken_test),
++	KUNIT_CASE(pon_nl_gpon_gem_new_id_range_test),
++	KUNIT_CASE(pon_nl_gpon_gem_map_id_range_test),
++	KUNIT_CASE(pon_nl_gpon_dev_set_password_test),
++	KUNIT_CASE(pon_nl_gpon_dev_set_password_pad_test),
++	KUNIT_CASE(pon_nl_gpon_dev_set_password_mode_test),
++	KUNIT_CASE(pon_nl_gpon_mode_change_ranges_test),
++	KUNIT_CASE(pon_nl_xg_pon_gem_id_range_test),
++	KUNIT_CASE(pon_nl_mode_change_tcont_test),
++	KUNIT_CASE(pon_nl_mode_change_gem_test),
++	KUNIT_CASE(pon_nl_mode_change_gem_map_test),
++	KUNIT_CASE(pon_nl_mode_same_test),
++	{}
++};
++
+ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_dev_get_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_ntf_test),
+@@ -3750,6 +4113,7 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_gem_new_full_test),
+ 	KUNIT_CASE(pon_nl_gem_new_fail_test),
+ 	KUNIT_CASE(pon_nl_gem_new_id_range_test),
++	KUNIT_CASE(pon_nl_gem_map_id_not_gpon_test),
+ 	KUNIT_CASE(pon_nl_gem_new_dir_range_test),
+ 	KUNIT_CASE(pon_nl_gem_del_unknown_test),
+ 	KUNIT_CASE(pon_nl_gem_del_netdev_test),
+@@ -3840,4 +4204,11 @@ static struct kunit_suite pon_nl_test_suite = {
+ 	.test_cases = pon_nl_test_cases,
+ };
+ 
+-kunit_test_suite(pon_nl_test_suite);
++static struct kunit_suite pon_nl_gpon_test_suite = {
++	.name = "pon_nl_gpon",
++	.init = pon_nl_gpon_test_init,
++	.exit = pon_test_exit,
++	.test_cases = pon_nl_gpon_test_cases,
++};
++
++kunit_test_suites(&pon_nl_test_suite, &pon_nl_gpon_test_suite);
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -146,6 +146,7 @@ struct pon_test_link_hook {
+ };
+ 
+ extern const struct pon_dev_caps pon_test_caps;
++extern const struct pon_dev_caps pon_test_caps_gpon;
+ extern const struct pon_dev_caps pon_test_caps_own_dma;
+ extern const struct pon_dev_ops pon_test_ops;
+ extern const struct pon_dev_ops pon_test_ops_no_channel;
+@@ -161,6 +162,7 @@ int pon_test_init_caps(struct kunit *test, const struct pon_dev_ops *ops,
+ int pon_test_init_ops(struct kunit *test, const struct pon_dev_ops *ops);
+ int pon_test_init(struct kunit *test);
+ int pon_test_init_full(struct kunit *test);
++int pon_test_init_gpon(struct kunit *test);
+ void pon_test_exit(struct kunit *test);
+ void pon_test_ops_set(struct pon_test_ctx *ctx, const struct pon_dev_ops *ops);
+ struct pon_dev_ops *pon_test_ops_copy(struct kunit *test,
+--- a/net/pon/tests/state.c
++++ b/net/pon/tests/state.c
+@@ -27,6 +27,21 @@
+ #define T_SERIAL_BYTE		0xab
+ #define T_SHORT_DELAY		1
+ #define T_TIMER_WAIT_US		USEC_PER_SEC
++#define T_S(x)			BIT(PON_PLOAM_STATE_##x)
++#define T_S_ALL			(T_S(O1) | T_S(O2) | T_S(O3) | T_S(O4) | \
++				 T_S(O5) | T_S(O6) | T_S(O7))
++
++static const u32 t_state_legal_gpon[] = {
++	[PON_PLOAM_STATE_UNKNOWN] = T_S_ALL,
++	[PON_PLOAM_STATE_O1]	  = T_S(O2) | T_S(O7),
++	[PON_PLOAM_STATE_O2]	  = T_S(O1) | T_S(O3) | T_S(O7),
++	[PON_PLOAM_STATE_O3]	  = T_S(O1) | T_S(O2) | T_S(O4) | T_S(O7),
++	[PON_PLOAM_STATE_O4]	  = T_S(O1) | T_S(O2) | T_S(O5) | T_S(O7),
++	[PON_PLOAM_STATE_O5]	  = T_S(O2) | T_S(O6) | T_S(O7),
++	[PON_PLOAM_STATE_O6]	  = T_S(O1) | T_S(O2) | T_S(O4) | T_S(O5) |
++				    T_S(O7),
++	[PON_PLOAM_STATE_O7]	  = T_S(O2),
++};
+ 
+ struct t_log;
+ 
+@@ -465,6 +480,195 @@ static void pon_lods_count_test(struct kunit *test)
+ 	t_lods_expect(test, 2, 1, 1);
+ }
+ 
++static void pon_lods_popup_not_gpon_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_activate(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O4),
++			-EINVAL);
++	t_lods_expect(test, 1, 0, 0);
++}
++
++/**
++ * t_gpon_activate() - take the test device to O5 through O3
++ * @ctx:	the test context
++ *
++ * Reports O1, O2, O3, O4 and O5. Each report must be accepted.
++ */
++static void t_gpon_activate(struct pon_test_ctx *ctx)
++{
++	static const enum pon_ploam_state path[] = {
++		PON_PLOAM_STATE_O1, PON_PLOAM_STATE_O2, PON_PLOAM_STATE_O3,
++		PON_PLOAM_STATE_O4, PON_PLOAM_STATE_O5,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(path); i++)
++		KUNIT_ASSERT_EQ(ctx->test,
++				pon_test_state_report(ctx, path[i]), 0);
++}
++
++static void pon_state_gpon_edge_table_10_1_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	u32 from, to;
++
++	for (from = PON_PLOAM_STATE_UNKNOWN; from <= PON_PLOAM_STATE_O7;
++	     from++) {
++		for (to = PON_PLOAM_STATE_O1; to <= PON_PLOAM_STATE_O7; to++) {
++			bool legal = t_state_legal_gpon[from] & BIT(to);
++
++			if (from == to)
++				continue;
++
++			pon_test_state_report(ctx, from);
++			KUNIT_EXPECT_EQ_MSG(test,
++					    pon_test_state_report(ctx, to),
++					    legal ? 0 : -EINVAL,
++					    "O%u to O%u", from, to);
++			KUNIT_EXPECT_EQ_MSG(test, pon_test_state(ctx), to,
++					    "O%u to O%u", from, to);
++		}
++	}
++}
++
++static void pon_state_gpon_activate_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_gpon_activate(ctx);
++	KUNIT_EXPECT_EQ(test, pon_test_state(ctx), PON_PLOAM_STATE_O5);
++}
++
++static void pon_state_gpon_mode_change_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O7);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O2),
++			0);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O4),
++			-EINVAL);
++
++	mutex_lock(&ctx->pdev->lock);
++	ctx->pdev->mode = PON_MODE_XGS_PON;
++	mutex_unlock(&ctx->pdev->lock);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O2);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O4),
++			0);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O7);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O2),
++			-EINVAL);
++}
++
++static void pon_lods_gpon_count_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_gpon_activate(ctx);
++	t_lods_expect(test, 0, 0, 0);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	t_lods_expect(test, 1, 0, 0);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O5);
++	t_lods_expect(test, 1, 1, 0);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O1);
++	t_lods_expect(test, 2, 1, 1);
++}
++
++static void pon_lods_gpon_popup_broadcast_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_gpon_activate(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O4),
++			0);
++	t_lods_expect(test, 1, 0, 1);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O5);
++	t_lods_expect(test, 1, 0, 1);
++}
++
++static void pon_lods_gpon_deactivate_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_gpon_activate(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O2),
++			0);
++	t_lods_expect(test, 1, 0, 0);
++
++	t_gpon_activate(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_EQ(test, pon_test_state_report(ctx, PON_PLOAM_STATE_O7),
++			0);
++	t_lods_expect(test, 2, 0, 0);
++}
++
++/**
++ * t_gpon_carrier_up() - bring the carrier of a GPON device up, then go to O6
++ * @test:	the test
++ * @devp:	filled in with the GEM network device of T_GEM_ID
++ *
++ * Brings a conduit up, adds a T-CONT, a GEM port and its GEM network device,
++ * activates the device and assigns the alloc-id. Both carriers must be up
++ * before and after O6.
++ */
++static void t_gpon_carrier_up(struct kunit *test, struct net_device **devp)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_up(test), 0);
++	pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	*devp = pon_test_gem_link_new(test, T_GEM_ID);
++
++	t_gpon_activate(ctx);
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	KUNIT_ASSERT_TRUE(test, netif_carrier_ok(ctx->netdev));
++	KUNIT_ASSERT_TRUE(test, netif_carrier_ok(*devp));
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(ctx->netdev));
++	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(*devp));
++}
++
++static void pon_carrier_gpon_popup_broadcast_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++
++	t_gpon_carrier_up(test, &dev);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O4);
++	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(ctx->netdev));
++	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(dev));
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O5);
++	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(ctx->netdev));
++	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(dev));
++}
++
++static void pon_carrier_gpon_deactivate_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++
++	t_gpon_carrier_up(test, &dev);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O2);
++	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(ctx->netdev));
++	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(dev));
++}
++
+ static void pon_carrier_gem_netdev_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -881,6 +1085,7 @@ static struct kunit_case pon_state_test_cases[] = {
+ 	KUNIT_CASE(pon_alarm_range_test),
+ 	KUNIT_CASE(pon_alarm_irq_test),
+ 	KUNIT_CASE(pon_lods_count_test),
++	KUNIT_CASE(pon_lods_popup_not_gpon_test),
+ 	KUNIT_CASE(pon_carrier_gem_netdev_test),
+ 	KUNIT_CASE(pon_carrier_mapper_netdev_test),
+ 	KUNIT_CASE(pon_carrier_no_tcont_test),
+@@ -928,4 +1133,24 @@ static struct kunit_suite pon_own_dma_test_suite = {
+ 	.test_cases = pon_own_dma_test_cases,
+ };
+ 
+-kunit_test_suites(&pon_state_test_suite, &pon_own_dma_test_suite);
++static struct kunit_case pon_state_gpon_test_cases[] = {
++	KUNIT_CASE(pon_state_gpon_edge_table_10_1_test),
++	KUNIT_CASE(pon_state_gpon_activate_test),
++	KUNIT_CASE(pon_state_gpon_mode_change_test),
++	KUNIT_CASE(pon_lods_gpon_count_test),
++	KUNIT_CASE(pon_lods_gpon_popup_broadcast_test),
++	KUNIT_CASE(pon_lods_gpon_deactivate_test),
++	KUNIT_CASE(pon_carrier_gpon_popup_broadcast_test),
++	KUNIT_CASE(pon_carrier_gpon_deactivate_test),
++	{}
++};
++
++static struct kunit_suite pon_state_gpon_test_suite = {
++	.name = "pon_state_gpon",
++	.init = pon_test_init_gpon,
++	.exit = pon_test_exit,
++	.test_cases = pon_state_gpon_test_cases,
++};
++
++kunit_test_suites(&pon_state_test_suite, &pon_own_dma_test_suite,
++		  &pon_state_gpon_test_suite);

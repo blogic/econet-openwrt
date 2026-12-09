@@ -1,0 +1,1244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 1 Oct 2026 10:38:34 +0200
+Subject: [PATCH] net: pon: offload the T-CONT scheduler
+
+Transmit queue N of the PON data interface carries T-CONT index N, so an
+ETS qdisc under mq child N+1 is the scheduler of that T-CONT. The core
+offloads it through the conduit onto the transmit channel that the MAC
+bound the T-CONT to and keeps the configuration.
+
+A PON MAC driver hands the qdisc to pon_dev_setup_tc() from the
+ndo_setup_tc of its data interface. The core asks the driver's
+tcont_channel callback, which the carrier already uses, for the channel
+of the T-CONT. It then calls the new setup_tc op of the conduit's driver
+with the channel, the type and the type data as ndo_setup_tc gave them,
+because the queues of a channel belong to the conduit's rings and only
+its driver programs them. A conduit without the op answers -EOPNOTSUPP.
+The data interface outlives the driver's unregister, so a tc command
+can arrive after it. The handler checks under the instance lock that
+the device is still registered.
+
+The core keeps the handle of the qdisc and answers a destroy and a stats
+request for that handle only, as mlxsw does. "tc qdisc replace" with a
+new handle creates the new qdisc before it destroys the old one, so the
+destroy of the old one comes last. A replace is offloaded only below the
+mq at the root of the data interface. An ets qdisc below another
+classful qdisc also has a parent with a small minor number and names no
+T-CONT.
+
+A T-CONT without a channel keeps the configuration until it gets one. An
+instance without a conduit keeps it the same way, because the qdisc
+layer ignores the result of the offload. A work item under rtnl offloads
+it again when the T-CONT moves to another alloc-id, when its alloc-id
+gets a channel (the tcont-alloc event of pon_dev_event()) or when a
+conduit pairs. A replace that the conduit refuses leaves the kept
+configuration and its pending state as they were. The work item does
+not run in the lent context: it waits for rtnl, which another task can
+hold for a long time, so the activation state machine must not wait
+with it. It takes the instance lock, so it cannot overtake the event
+that asked for it.
+
+A channel that a T-CONT leaves loses the scheduler: the core sends
+TC_ETS_DESTROY to it on a destroy from tc, on a move to another
+alloc-id, on tcont-del, at the unregister and when the driver releases
+the channel. It leaves the channel alone when the scheduler of another
+T-CONT sits there, because channels move between T-CONTs with their
+alloc-ids. The work item takes the schedulers off the released channels
+before it offloads the pending ones, so the next owner of a channel
+keeps its own.
+
+A tcont-dealloc event marks the scheduler pending again, so the next
+tcont-alloc offloads it. The states O1, O2, O3 and O7 mark every
+scheduler pending, because the ONU holds no alloc-id there and the
+driver sends no tcont-dealloc event for them. O4 and O6 do not: a POPUP
+message takes the ONU from there to O5 with the channels it had. The
+driver must release the channels before it reports the state. It must
+report tcont-alloc for every alloc-id it binds, the default one too.
+
+The core answers TC_ETS_STATS itself: the qdisc shows as offloaded while
+the channel of the T-CONT runs the configuration that tc holds.
+
+The qdisc layer offloads only to a device that advertises NETIF_F_HW_TC,
+so the MAC driver sets that feature on the data interface. An OMCI
+daemon that reads the priority queue and traffic scheduler managed
+entities of ITU-T G.988 expresses them through tc rather than through
+the netlink family, so the family carries no queue object.
+
+The OMCI has to reach the OLT under any upstream load, so the setup_tc
+op of the conduit's driver refuses a configuration that would lower the
+priority of the OMCI on the T-CONT of the default alloc-id. The offload
+reaches the hardware only through a conduit: a PON MAC driver whose own
+DMA sends the frames gets no offload of its T-CONT schedulers.
+
+A channel has one scheduler. Two T-CONTs that hold the same alloc-id
+share its transmit channel. The first ets qdisc takes the channel and
+the qdisc of the other T-CONT is answered with -EBUSY. The core does not
+keep the parameters of that qdisc. A scheduler that reaches the channel
+by a rebind waits there. It gets the channel once the first qdisc is
+deleted or its T-CONT leaves the alloc-id, because a destroy schedules
+the rebind.
+
+tcont-set still refuses an alloc-id that another T-CONT holds, so
+through netlink only a mode that lifts the refusal reaches a shared
+channel.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  95 ++++-
+ include/net/pon/functions.h      |   2 +
+ include/net/pon/types.h          |  36 +-
+ net/pon/Makefile                 |   2 +-
+ net/pon/pon.h                    |  35 ++
+ net/pon/pon_conduit.c            |  45 ++-
+ net/pon/pon_main.c               |  47 ++-
+ net/pon/pon_nl.c                 |   5 +
+ net/pon/pon_state.c              |  38 +-
+ net/pon/pon_tc.c                 | 572 +++++++++++++++++++++++++++++++
+ 10 files changed, 854 insertions(+), 23 deletions(-)
+ create mode 100644 net/pon/pon_tc.c
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -118,7 +118,8 @@ What the ONU does discard are the alloc-ids (clause C.6.1.5.7). The OLT assigns
+ them again over PLOAM once the ONU is back in O5 and the driver binds each one
+ to a transmit channel and reports ``tcont-alloc``. The default alloc-id, equal
+ to the ONU-ID, is not assigned by a message. The driver binds it with the
+-ONU-ID and it may carry user traffic as well as the OMCC. A GEM port whose
++ONU-ID and reports ``tcont-alloc`` for it too. It may carry user traffic as
++well as the OMCC. A GEM port whose
+ alloc-id has no channel yet is held and carries no traffic. The carrier of the
+ PON interfaces is up in O5 and O6 while at least one GEM port rides an alloc-id
+ that has a channel. On a MAC whose frames ride a conduit (see below) the
+@@ -169,6 +170,11 @@ handler runs with the instance lock held, so it may sleep. One worker drains
+ the list one item at a time, so the ordering a driver sees is the order it
+ queued in.
+ 
++The offload of a T-CONT's scheduler does not run in that context. It waits for
++rtnl, which another task can hold for a long time. The activation state
++machine must not wait with it. It takes the instance lock, so it cannot
++overtake the event that asked for it.
++
+ A driver arms its activation timers as ``pon_delayed_work``, so their handlers
+ run in the same context. ``pon_work_cancel()`` and
+ ``pon_delayed_work_cancel()`` must be called with the instance lock held,
+@@ -245,7 +251,8 @@ unchecked goes through ``omci_verify`` as described above, so the conduit's
+ MTU never drops below 1980 bytes. A MAC with a DMA of its own needs no
+ conduit: it hands what it receives to ``pon_dev_rx()``, which
+ ``pon_conduit_rx()`` calls too. It sends from its ``omci_xmit`` and
+-``gem_xmit`` callbacks.
++``gem_xmit`` callbacks. The qdisc offload of the T-CONT schedulers described
++below goes through a conduit only.
+ 
+ The OMCI is how the OLT manages the ONU, so it must reach the OLT under any
+ upstream load. The conduit's driver sends an OMCI PDU on a transmit path of
+@@ -253,7 +260,8 @@ its own. No data frame waits in its queue or its ring and no qdisc of a PON
+ network device lowers its priority. The PDU still rides the T-CONT of the
+ default alloc-id, which carries the OMCC and may carry user data (ITU-T
+ G.9807.1 clause C.6.1.5.7), so the driver gives it the queue of the highest
+-priority there. The same holds downstream: the driver receives an OMCI PDU on
++priority there and refuses a scheduler for that T-CONT that would take this
++priority away. The same holds downstream: the driver receives an OMCI PDU on
+ a ring of its own, so that no downstream data load drops it before it reaches
+ the core.
+ 
+@@ -270,6 +278,84 @@ its MTU. The MAC driver calls ``pon_conduit_mtu_set()`` from the
+ ``ndo_change_mtu`` of the data interface. A change that the conduit's driver
+ refuses is refused.
+ 
++Upstream scheduling
++===================
++
++G.988 describes the upstream scheduler of an ONU with its own managed
++entities: a T-CONT holds priority queues, each with a weight and a priority,
++under a traffic scheduler that is strict or weighted round robin. The kernel
++already has that model, so the subsystem carries no queue object of its own.
++
++The PON data interface, named ``pon0`` in these examples, has one transmit
++queue per T-CONT index and the frame's GEM port names the T-CONT that queue
++N carries. The qdisc attached to queue N, which is the ``mq`` child ``N+1``,
++is the scheduler of that T-CONT and an ``ets`` qdisc there is offloaded onto
++the transmit channel the MAC driver bound the T-CONT to. Its bands are the
++hardware queues within the channel, selected by ``skb->priority``, as on the
++Ethernet ports of the same silicon::
++
++    tc qdisc replace dev pon0 root handle 1: mq
++    tc qdisc replace dev pon0 parent 1:2 handle 12: ets bands 8 strict 2 \
++        quanta 1000 1000 1000 1000 1000 1000 priomap 2 3 4 5 6 7 1 0
++
++configures T-CONT index 1 with two strict bands for the two highest priorities
++and six weighted ones below them. A T-CONT the OLT has not assigned an alloc-id
++to yet keeps the configuration and receives it once the alloc-id is bound. An
++instance without a conduit keeps it the same way and the conduit receives it
++when it pairs. The core offloads it again whenever ``tcont-set`` binds the
++T-CONT to another alloc-id, because the T-CONT may be on another channel then.
++The core does all of this from a work item that holds rtnl as the qdisc layer
++does. A channel keeps a scheduler until it is told otherwise, so the core
++takes the scheduler off the channel it offloaded it to when the T-CONT leaves
++that channel: when the driver released the channel, when the T-CONT moves to
++another alloc-id, when the qdisc is deleted, when the T-CONT is deleted and
++when the MAC driver unregisters. It leaves the channel alone when the scheduler
++of another T-CONT sits there by then. The work item takes the schedulers off
++the released channels before it offloads the pending ones, so the next owner of
++a channel never loses its own scheduler to the one before.
++
++A channel has one scheduler. Where two T-CONTs hold the same alloc-id, the first
++``ets`` qdisc takes the channel. The qdisc of the other T-CONT is not offloaded
++and ``tc`` shows it so. The core does not keep its parameters: replace that
++qdisc once the first qdisc is deleted or its T-CONT leaves the alloc-id. A
++scheduler that was offloaded before its T-CONT came to a shared alloc-id
++waits. The core offloads it when the channel is free.
++
++Only a direct child of the ``mq`` at the root is offloaded. An ``ets`` qdisc
++below another qdisc stays in software. The qdisc layer destroys a qdisc after
++it created the one that takes its place. So the core remembers the handle of
++the ``ets`` it offloads and ignores a destroy with another handle.
++
++``tc qdisc show`` marks the ``ets`` qdisc ``offloaded`` while the channel runs
++it: not while it waits for an alloc-id or a conduit and not after the conduit
++refused the last change. The conduit refuses a change that would lower the
++priority of the OMCI on the T-CONT of the default alloc-id (see the conduit
++above). The qdisc layer offloads only to a device that advertises
++``NETIF_F_HW_TC``, so the MAC driver sets it on the data interface.
++
++A new activation can bind an alloc-id to another channel. So every scheduler
++waits again once the ONU enters O1, O2, O3 or O7, where it holds no alloc-id.
++The core offloads it when the driver reports ``tcont-alloc`` for the alloc-id
++of its T-CONT. O4 and O6 change nothing, because a POPUP message can take the
++ONU back to O5 with the channels it had. This gives the driver two rules:
++
++- It releases the channel of every alloc-id before it reports O1, O2, O3 or O7.
++  It need not report ``tcont-dealloc`` for them.
++- It reports ``tcont-alloc`` for each alloc-id that it binds, also for the
++  default one and also when the alloc-id returns to the channel it had.
++
++To take the scheduler off a T-CONT, replace it rather than delete it::
++
++    tc qdisc replace dev pon0 parent 1:2 fq_codel
++
++as on any multiqueue device: deleting the child of ``mq`` leaves the queue with
++no qdisc at all and every frame of that T-CONT is dropped until one is put
++back.
++
++The OMCI daemon that reads the priority queue and traffic scheduler entities is
++expected to express them through this interface rather than through the netlink
++family.
++
+ Netlink interface
+ =================
+ 
+@@ -373,5 +459,8 @@ The kernel-internal interfaces, pulled from the source.
+ .. kernel-doc:: net/pon/pon_mapper.c
+    :export:
+ 
++.. kernel-doc:: net/pon/pon_tc.c
++   :export:
++
+ .. kernel-doc:: net/pon/pon_ploam_msg.c
+    :export:
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -75,6 +75,8 @@ int pon_conduit_xmit(struct pon_dev *pdev, struct sk_buff *skb,
+ int pon_conduit_addr_set(struct pon_dev *pdev, const u8 *addr);
+ int pon_conduit_mtu_set(struct pon_dev *pdev, const struct net_device *dev,
+ 			unsigned int mtu);
++int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
++		     void *type_data);
+ 
+ /**
+  * netdev_uses_pon() - whether a network device belongs to a PON MAC
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -21,6 +21,8 @@ struct pon_conduit;
+ struct pon_dev;
+ struct pon_work;
+ 
++#define PON_TX_CHANNELS		(U8_MAX + 1)
++
+ typedef void (*pon_work_func_t)(struct pon_dev *pdev, struct pon_work *work);
+ 
+ /**
+@@ -77,7 +79,9 @@ struct pon_identity {
+ 
+ /**
+  * struct pon_tcont_cfg - one T-CONT binding
+- * @index: T-CONT index in the device, 0 based
++ * @index: T-CONT index in the device, 0 based. It is also the transmit
++ *	   queue of the data interface that carries the T-CONT's frames, so
++ *	   the scheduler of a T-CONT is the qdisc on that queue
+  * @alloc_id: alloc-id assigned by the OLT
+  */
+ struct pon_tcont_cfg {
+@@ -231,13 +235,21 @@ enum pon_rx_result {
+  *	  device and the OMCI channel at once and without the conduit's own
+  *	  transmit lock, so the driver locks its ring itself.
+  *	  The driver sends an OMCI PDU (@info->oam) on a transmit path of its
+- *	  own: no data frame waits in its queue or its ring, so the OMCI
+- *	  reaches the OLT ahead of the data whatever the qdiscs of the PON
+- *	  network devices say.
++ *	  own: no data frame waits in its queue or its ring and no @setup_tc
++ *	  call lowers its priority, so the OMCI reaches the OLT ahead of the
++ *	  data whatever the qdiscs of the PON network devices say.
++ * @setup_tc: offload a qdisc of the PON data interface onto the transmit
++ *	      channel a T-CONT is bound to, optional. @type and @type_data
++ *	      are what ndo_setup_tc was given. The channel is the one the
++ *	      MAC driver named through its tcont_channel callback. The driver
++ *	      refuses a configuration that would lower the priority of the
++ *	      OMCI. Called with rtnl and the instance lock held.
+  */
+ struct pon_conduit_ops {
+ 	int (*xmit)(struct net_device *conduit, struct sk_buff *skb,
+ 		    const struct pon_tx_info *info);
++	int (*setup_tc)(struct net_device *conduit, unsigned int channel,
++			enum tc_setup_type type, void *type_data);
+ };
+ 
+ /**
+@@ -288,6 +300,13 @@ struct pon_conduit_ops {
+  * @work: the single worker that drains @work_list
+  * @work_list: work items waiting for the instance's context
+  * @work_lock: guards @work_list, taken from hard interrupt
++ * @tc_work: offloads the scheduler of a T-CONT again once it moved to
++ *	     another alloc-id or got a channel it lacked. Takes the
++ *	     schedulers of @ets_stale off. Runs under rtnl, which the
++ *	     conduit's ndo_setup_tc path needs
++ * @ets_stale: conduit transmit channels that still hold the scheduler of a
++ *	       T-CONT that was deleted or lost the channel, until @tc_work
++ *	       takes it off
+  * @going_away: set on the unregister path, so a work item already past its
+  *		scheduling point does not reach a driver that is leaving
+  * @rcu: RCU head for freeing the structure
+@@ -331,6 +350,8 @@ struct pon_dev {
+ 	u32 omci_portid;
+ 	struct sk_buff_head omci_rxq;
+ 	struct pon_work omci_rx_work;
++	struct work_struct tc_work;
++	DECLARE_BITMAP(ets_stale, PON_TX_CHANNELS);
+ 	bool going_away;
+ 
+ 	struct rcu_head rcu;
+@@ -384,9 +405,10 @@ struct pon_dev_ops {
+ 
+ 	/**
+ 	 * @tcont_channel: the conduit transmit channel a T-CONT is bound to,
+-	 *		   optional. The core asks it for the carrier, which is
+-	 *		   up while a GEM port rides a T-CONT with a channel.
+-	 *		   Without it the carrier rises with the first GEM
++	 *		   optional. The core asks it for the carrier too, which
++	 *		   is up while a GEM port rides a T-CONT with a channel.
++	 *		   Without it no qdisc of the data interface is
++	 *		   offloaded and the carrier rises with the first GEM
+ 	 *		   port. Return the channel, -ENOLINK while the OLT has
+ 	 *		   not assigned the alloc-id and the T-CONT has no
+ 	 *		   channel yet, or another negative errno. The default
+--- a/net/pon/Makefile
++++ b/net/pon/Makefile
+@@ -2,7 +2,7 @@
+ 
+ obj-$(CONFIG_PON) += pon.o
+ 
+-pon-y := pon_main.o pon_nl.o pon_omci.o pon_gem.o pon_conduit.o \
++pon-y := pon_main.o pon_nl.o pon_omci.o pon_gem.o pon_conduit.o pon_tc.o \
+ 	 pon_work.o pon_state.o pon_ploam_msg.o pon_mapper.o \
+ 	 pon_link.o pon-nl-gen.o
+ 
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -9,6 +9,7 @@
+ #include <linux/mutex.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
++#include <net/pkt_cls.h>
+ #include <net/pon.h>
+ #include <net/rtnetlink.h>
+ 
+@@ -22,10 +23,32 @@ extern struct mutex pon_devs_lock;
+  * struct pon_tcont - one T-CONT of an instance
+  * @list:	entry in the instance's @tconts list
+  * @cfg:	the configuration tcont-set last stored
++ * @ets:	the ETS scheduler tc last configured on the T-CONT's queue
++ * @ets_set:	@ets holds a scheduler to offload
++ * @ets_pending: @ets is not offloaded to the current channel yet, because
++ *		 the T-CONT has no channel or moved to another one
++ * @ets_refused: the conduit refused the last configuration tc replaced @ets
++ *		 with, so tc holds a scheduler that the hardware does not run
++ * @ets_offloaded: the core offloaded @ets onto @ets_channel and has not taken
++ *		   it off again
++ * @ets_channel: the conduit transmit channel @ets was last offloaded to,
++ *		 valid when @ets_offloaded
++ * @ets_handle:	the handle of the qdisc that @ets came from
++ *
++ * The scheduler tc last configured on the T-CONT's queue is kept, because
++ * the T-CONT can move to another alloc-id and so to another conduit channel.
++ * The qdisc layer does not offload again on its own.
+  */
+ struct pon_tcont {
+ 	struct list_head list;
+ 	struct pon_tcont_cfg cfg;
++	struct tc_ets_qopt_offload_replace_params ets;
++	bool ets_set;
++	bool ets_pending;
++	bool ets_refused;
++	bool ets_offloaded;
++	u8 ets_channel;
++	u32 ets_handle;
+ };
+ 
+ /**
+@@ -69,6 +92,7 @@ struct pon_gem *pon_gem_find(struct pon_dev *pdev, u16 gem_id);
+ int pon_gem_channel(struct pon_dev *pdev, const struct pon_gem *gem);
+ struct pon_gem_map *pon_gem_map_find(struct pon_dev *pdev,
+ 				     const struct pon_gem_map_cfg *cfg);
++void pon_tc_rebind_sched(struct pon_dev *pdev);
+ 
+ void pon_work_worker(struct work_struct *work);
+ void pon_work_drain(struct pon_dev *pdev);
+@@ -149,6 +173,17 @@ void pon_conduit_sync(struct pon_dev *pdev);
+ bool pon_conduit_running(struct pon_dev *pdev);
+ int pon_conduit_notifier_register(void);
+ void pon_conduit_notifier_unregister(void);
++int pon_conduit_setup_tc(struct pon_dev *pdev, unsigned int channel,
++			 enum tc_setup_type type, void *type_data,
++			 bool *paired);
++
++void pon_tc_rebind(struct pon_dev *pdev);
++void pon_tc_alloc_bound(struct pon_dev *pdev, u32 alloc_id);
++void pon_tc_alloc_unbound(struct pon_dev *pdev, u32 alloc_id);
++void pon_tc_session_ended(struct pon_dev *pdev);
++void pon_tc_conduit_paired(struct pon_dev *pdev);
++void pon_tc_tcont_release(struct pon_dev *pdev, struct pon_tcont *tcont);
++void pon_tc_unload(struct pon_dev *pdev);
+ 
+ int pon_gem_link_register(void);
+ void pon_gem_link_unregister(void);
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -231,13 +231,15 @@ static void pon_conduit_up_sample(struct pon_dev *pdev)
+ }
+ 
+ /**
+- * pon_conduit_sync() - give a newly paired conduit the address and the MTU
++ * pon_conduit_sync() - give a newly paired conduit the address, the MTU and
++ *			the schedulers
+  * @pdev:	PON device structure
+  *
+  * After a pairing, outside every lock: the conduit's driver programs its
+  * address and its MTU under rtnl, which is never taken while an instance lock
+- * is held. The carrier follows the new conduit. A conduit that refuses the
+- * address or the MTU is warned about and stays paired.
++ * is held. The carrier follows the new conduit and the kept schedulers of the
++ * T-CONTs follow from a work item. A conduit that refuses the address or the
++ * MTU is warned about and stays paired.
+  *
+  * The instance reads whether the conduit is up, which the notifier follows
+  * from then on.
+@@ -271,6 +273,7 @@ void pon_conduit_sync(struct pon_dev *pdev)
+ 	rtnl_unlock();
+ 
+ 	pon_conduit_carrier_update(pdev);
++	pon_tc_conduit_paired(pdev);
+ }
+ EXPORT_SYMBOL_IF_KUNIT(pon_conduit_sync);
+ 
+@@ -484,6 +487,42 @@ void pon_conduit_detach(struct pon_dev *pdev)
+ 	mutex_unlock(&pon_devs_lock);
+ }
+ 
++/**
++ * pon_conduit_setup_tc() - offload a qdisc onto a transmit channel
++ * @pdev:	PON device structure
++ * @channel:	the conduit transmit channel a T-CONT is bound to
++ * @type:	what tc is setting up
++ * @type_data:	the qdisc's offload parameters
++ * @paired:	set to whether a conduit is paired, so that a caller tells a
++ *		missing conduit apart from any errno of the conduit's driver
++ *
++ * Hands the qdisc to the setup_tc callback of the conduit's driver.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0, also without a conduit, -EOPNOTSUPP when the conduit's driver
++ * offloads no qdisc, or what the conduit's driver answered.
++ */
++int pon_conduit_setup_tc(struct pon_dev *pdev, unsigned int channel,
++			 enum tc_setup_type type, void *type_data,
++			 bool *paired)
++{
++	const struct pon_conduit_ops *ops;
++	struct net_device *conduit;
++	netdevice_tracker tracker;
++	int err;
++
++	conduit = pon_conduit_hold(pdev, &ops, &tracker);
++	*paired = !!conduit;
++	if (!conduit)
++		return 0;
++
++	err = ops->setup_tc ? ops->setup_tc(conduit, channel, type, type_data) :
++			      -EOPNOTSUPP;
++	netdev_put(conduit, &tracker);
++
++	return err;
++}
++
+ /**
+  * pon_conduit_mtu_largest() - the MTU the conduit needs
+  * @pdev:	PON device structure
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -5,6 +5,7 @@
+ #include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+@@ -147,6 +148,38 @@ struct pon_gem_map *pon_gem_map_find(struct pon_dev *pdev,
+ }
+ EXPORT_SYMBOL_IF_KUNIT(pon_gem_map_find);
+ 
++/**
++ * pon_dev_tc_work() - offload the pending schedulers of the T-CONTs
++ * @work:	the instance's @tc_work
++ *
++ * Queued by pon_tc_rebind_sched(). pon_dev_unregister() disables the item
++ * before it frees the T-CONTs, so it never runs after that.
++ *
++ * Context: Process context. Takes rtnl and then @pdev->lock.
++ */
++static void pon_dev_tc_work(struct work_struct *work)
++{
++	struct pon_dev *pdev = container_of(work, struct pon_dev, tc_work);
++
++	rtnl_lock();
++	mutex_lock(&pdev->lock);
++	pon_tc_rebind(pdev);
++	mutex_unlock(&pdev->lock);
++	rtnl_unlock();
++}
++
++/**
++ * pon_tc_rebind_sched() - offload the pending schedulers of the T-CONTs
++ * @pdev:	PON device structure
++ *
++ * Safe from any context. Does nothing once pon_dev_unregister() has disabled
++ * the work item.
++ */
++void pon_tc_rebind_sched(struct pon_dev *pdev)
++{
++	queue_work(system_dfl_wq, &pdev->tc_work);
++}
++
+ /**
+  * pon_dev_create() - create and register a PON device
+  * @netdev:	the PON data interface, already registered, with
+@@ -211,6 +244,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 	xa_init(&pdev->gem_mappers);
+ 	INIT_LIST_HEAD(&pdev->work_list);
+ 	INIT_WORK(&pdev->work, pon_work_worker);
++	INIT_WORK(&pdev->tc_work, pon_dev_tc_work);
+ 	refcount_set(&pdev->refcnt, 1);
+ 
+ 	pon_omci_init(pdev);
+@@ -288,8 +322,10 @@ EXPORT_SYMBOL_GPL(pon_dev_put);
+  * @pdev:	PON device structure
+  *
+  * Stops the upstream link through the driver's enable callback when it is
+- * enabled, then withdraws the device. Once this returns no netlink request,
+- * no work item and no network device of the core reaches the driver.
++ * enabled, then withdraws the device. It takes the schedulers of the T-CONTs
++ * off the conduit's channels while the conduit is still paired. Once this
++ * returns no netlink request, no work item and no network device of the core
++ * reaches the driver.
+  *
+  * The device itself stays until the driver calls pon_dev_put(). What a
+  * driver still reports to it in between, from an interrupt or from the data
+@@ -321,9 +357,16 @@ void pon_dev_unregister(struct pon_dev *pdev)
+ 	WRITE_ONCE(pdev->going_away, true);
+ 	mutex_unlock(&pdev->lock);
+ 
++	rtnl_lock();
++	mutex_lock(&pdev->lock);
++	pon_tc_unload(pdev);
++	mutex_unlock(&pdev->lock);
++	rtnl_unlock();
++
+ 	pon_conduit_detach(pdev);
+ 	pon_work_drain(pdev);
+ 	disable_work_sync(&pdev->work);
++	disable_work_sync(&pdev->tc_work);
+ 
+ 	pon_gem_netdevs_unregister(pdev);
+ 	pon_mapper_netdevs_unregister(pdev);
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -977,6 +977,10 @@ int pon_nl_tcont_set_doit(struct sk_buff *skb, struct genl_info *info)
+ 	}
+ 
+ 	pon_dev_carrier_update(pdev);
++	if (changed && tcont->ets_set) {
++		tcont->ets_pending = true;
++		pon_tc_rebind_sched(pdev);
++	}
+ 
+ 	if (is_new)
+ 		pon_nl_notify_tcont(pdev, tcont, PON_CMD_TCONT_ADD_NTF);
+@@ -1142,6 +1146,7 @@ int pon_nl_tcont_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 
+ 	pon_nl_notify_tcont(pdev, tcont, PON_CMD_TCONT_DEL_NTF);
+ 
++	pon_tc_tcont_release(pdev, tcont);
+ 	list_del(&tcont->list);
+ 	kfree(tcont);
+ 	pon_nl_obj_gen_inc();
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -124,8 +124,8 @@ static bool pon_dev_gem_bound(struct pon_dev *pdev)
+  * The carrier is up in O5 or O6 while a conduit that is up is paired with
+  * the instance and at least one GEM port rides a T-CONT that has a transmit
+  * channel, as the driver's tcont_channel callback answers. That includes
+- * the default alloc-id, which carries data too and which the driver binds
+- * without a tcont-alloc event. Without the callback a GEM port is enough.
++ * the default alloc-id, which carries data too. Without the callback a GEM
++ * port is enough.
+  * A MAC with a DMA of its own (own_dma in its capabilities) has no conduit
+  * and needs none. The GEM and the gem-mapper network devices follow the
+  * data interface.
+@@ -157,6 +157,22 @@ void pon_dev_carrier_update(struct pon_dev *pdev)
+ }
+ EXPORT_SYMBOL_IF_KUNIT(pon_dev_carrier_update);
+ 
++/**
++ * pon_state_drops_alloc_ids() - whether the ONU holds no alloc-id in a state
++ * @state:	the activation state the MAC reached
++ *
++ * The driver sends no tcont-dealloc event for these states, so
++ * pon_dev_state_report() marks every kept scheduler pending when the ONU
++ * enters one of them.
++ *
++ * Return: true for O1, O2, O3 and O7, false otherwise.
++ */
++static bool pon_state_drops_alloc_ids(enum pon_ploam_state state)
++{
++	return state == PON_PLOAM_STATE_O1 || state == PON_PLOAM_STATE_O2 ||
++	       state == PON_PLOAM_STATE_O3 || state == PON_PLOAM_STATE_O7;
++}
++
+ /**
+  * pon_dev_state_report() - report the activation state the MAC reached
+  * @pdev:	PON device structure
+@@ -211,6 +227,9 @@ int pon_dev_state_report(struct pon_dev *pdev, enum pon_ploam_state state)
+ 		    pon_dev_state_name(pdev, old),
+ 		    pon_dev_state_name(pdev, state));
+ 
++	if (pon_state_drops_alloc_ids(state))
++		pon_tc_session_ended(pdev);
++
+ 	pon_dev_carrier_update(pdev);
+ 	pon_nl_notify_ploam(pdev);
+ 
+@@ -227,9 +246,10 @@ EXPORT_SYMBOL_GPL(pon_dev_state_report);
+  *
+  * A tcont-alloc event means the driver bound the alloc-id to a channel, so
+  * the GEM ports that ride it carry traffic from then on: the carrier may
+- * rise. A tcont-dealloc event means the driver released the channel: the
+- * carrier may fall. An event that arrives once pon_dev_unregister() has
+- * begun is dropped.
++ * rise and a scheduler that waited for the channel is offloaded. A
++ * tcont-dealloc event means the driver released the channel: the carrier
++ * may fall and the scheduler waits for the next tcont-alloc. An event that
++ * arrives once pon_dev_unregister() has begun is dropped.
+  */
+ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
+ {
+@@ -238,9 +258,13 @@ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
+ 	if (pdev->going_away)
+ 		return;
+ 
+-	if (ev->type == PON_EVENT_TYPE_TCONT_ALLOC ||
+-	    ev->type == PON_EVENT_TYPE_TCONT_DEALLOC)
++	if (ev->type == PON_EVENT_TYPE_TCONT_ALLOC) {
+ 		pon_dev_carrier_update(pdev);
++		pon_tc_alloc_bound(pdev, ev->alloc_id);
++	} else if (ev->type == PON_EVENT_TYPE_TCONT_DEALLOC) {
++		pon_dev_carrier_update(pdev);
++		pon_tc_alloc_unbound(pdev, ev->alloc_id);
++	}
+ 
+ 	pon_nl_notify_event(pdev, ev);
+ }
+--- /dev/null
++++ b/net/pon/pon_tc.c
+@@ -0,0 +1,572 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/bitmap.h>
++#include <linux/netdevice.h>
++#include <net/pkt_cls.h>
++#include <net/pkt_sched.h>
++#include <net/pon.h>
++#include <net/sch_generic.h>
++
++#include "pon.h"
++
++/**
++ * pon_tc_channel_named() - whether a T-CONT's scheduler sits on a channel
++ * @pdev:	PON device structure
++ * @channel:	the conduit transmit channel
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true when the core offloaded the scheduler of a T-CONT onto
++ * @channel and has not taken it off again, false otherwise.
++ */
++static bool pon_tc_channel_named(struct pon_dev *pdev, unsigned int channel)
++{
++	struct pon_tcont *tcont;
++
++	list_for_each_entry(tcont, &pdev->tconts, list)
++		if (tcont->ets_offloaded && tcont->ets_channel == channel)
++			return true;
++
++	return false;
++}
++
++/**
++ * pon_tc_channel_shared() - whether another T-CONT's scheduler stays on a
++ *			     channel
++ * @pdev:	PON device structure
++ * @tcont:	the T-CONT that asks for @channel
++ * @channel:	the conduit transmit channel
++ *
++ * A channel has one scheduler. T-CONTs share a channel while they hold the
++ * same alloc-id. A scheduler that waits to move to another channel does not
++ * count: it leaves @channel in the same pon_tc_rebind().
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true when the scheduler of a T-CONT other than @tcont sits on
++ * @channel and is not about to leave it, false otherwise.
++ */
++static bool pon_tc_channel_shared(struct pon_dev *pdev,
++				  const struct pon_tcont *tcont,
++				  unsigned int channel)
++{
++	struct pon_tcont *other;
++
++	list_for_each_entry(other, &pdev->tconts, list)
++		if (other != tcont && other->ets_offloaded &&
++		    !other->ets_pending && other->ets_channel == channel)
++			return true;
++
++	return false;
++}
++
++/**
++ * pon_tc_channel_destroy() - take an offloaded scheduler off a channel
++ * @pdev:	PON device structure
++ * @channel:	the conduit transmit channel the scheduler was offloaded to
++ *
++ * Sends TC_ETS_DESTROY for @channel, so the channel falls back to strict
++ * priority, unless the scheduler of another T-CONT sits there now. Channels
++ * are shared over time, because an alloc-id and with it a channel can move
++ * from one T-CONT to another. Without a conduit there is nothing to take off.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0, or what pon_conduit_setup_tc() answered.
++ */
++static int pon_tc_channel_destroy(struct pon_dev *pdev, unsigned int channel)
++{
++	struct tc_ets_qopt_offload opt = {
++		.command = TC_ETS_DESTROY,
++	};
++	bool paired;
++
++	if (pon_tc_channel_named(pdev, channel))
++		return 0;
++
++	return pon_conduit_setup_tc(pdev, channel, TC_SETUP_QDISC_ETS, &opt,
++				    &paired);
++}
++
++/**
++ * pon_tc_tcont_unload() - take the scheduler of a T-CONT off its channel
++ * @pdev:	PON device structure
++ * @tcont:	the T-CONT
++ *
++ * Does nothing when the core has not offloaded the T-CONT's scheduler.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0, or what pon_tc_channel_destroy() answered.
++ */
++static int pon_tc_tcont_unload(struct pon_dev *pdev, struct pon_tcont *tcont)
++{
++	if (!tcont->ets_offloaded)
++		return 0;
++
++	tcont->ets_offloaded = false;
++
++	return pon_tc_channel_destroy(pdev, tcont->ets_channel);
++}
++
++/**
++ * pon_tc_ets_offload() - offload an ETS qdisc onto the channel of a T-CONT
++ * @pdev:	PON device structure
++ * @tcont:	the T-CONT whose queues the qdisc schedules
++ * @opt:	the qdisc's replace parameters
++ *
++ * A T-CONT that has no conduit channel yet keeps the configuration and gets
++ * it once the OLT assigns the alloc-id, as a qdisc on a cable that is not
++ * plugged in yet. An instance without a conduit keeps it the same way and
++ * gets it once a conduit pairs. A T-CONT whose scheduler the core offloaded
++ * onto another channel before has it taken off there first. A channel that
++ * holds the scheduler of another T-CONT on the same alloc-id is refused and
++ * the configuration waits for the channel.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0 when the qdisc is offloaded or waits for the channel or the
++ * conduit, -EBUSY when the scheduler of another T-CONT stays on the channel,
++ * the driver's errno from its tcont_channel callback, or what
++ * pon_conduit_setup_tc() answered.
++ */
++static int pon_tc_ets_offload(struct pon_dev *pdev, struct pon_tcont *tcont,
++			      struct tc_ets_qopt_offload *opt)
++{
++	bool paired;
++	int channel;
++	int err;
++
++	channel = pdev->ops->tcont_channel(pdev, &tcont->cfg);
++	tcont->ets_pending = channel == -ENOLINK;
++	if (channel < 0 && channel != -ENOLINK)
++		return channel;
++
++	if (tcont->ets_offloaded && tcont->ets_channel != channel) {
++		err = pon_tc_tcont_unload(pdev, tcont);
++		if (err)
++			netdev_warn(pdev->main_netdev,
++				    "removing the scheduler of T-CONT %u from channel %u failed: %d\n",
++				    tcont->cfg.index, tcont->ets_channel, err);
++	}
++	if (channel == -ENOLINK)
++		return 0;
++	if (pon_tc_channel_shared(pdev, tcont, channel)) {
++		tcont->ets_pending = true;
++		return -EBUSY;
++	}
++
++	err = pon_conduit_setup_tc(pdev, channel, TC_SETUP_QDISC_ETS, opt,
++				   &paired);
++	if (err)
++		return err;
++	if (!paired) {
++		tcont->ets_pending = true;
++		return 0;
++	}
++
++	tcont->ets_channel = channel;
++	tcont->ets_offloaded = true;
++
++	return 0;
++}
++
++/**
++ * pon_tc_ets_stats() - tell tc whether the scheduler of a T-CONT runs
++ * @pdev:	PON device structure
++ * @opt:	the qdisc's offload parameters, a TC_ETS_STATS request
++ *
++ * The qdisc layer marks a qdisc offloaded when the answer is 0. That holds
++ * while the core has the configuration tc holds on the channel the T-CONT
++ * has now: not while it waits for a channel or a conduit and not after the
++ * conduit refused tc's last replace. No counter is filled in.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0 when the scheduler is offloaded, -EOPNOTSUPP otherwise, also
++ * when no T-CONT has the index.
++ */
++static int pon_tc_ets_stats(struct pon_dev *pdev,
++			    struct tc_ets_qopt_offload *opt)
++{
++	struct pon_tcont *tcont;
++
++	tcont = pon_tcont_find(pdev, TC_H_MIN(opt->parent) - 1);
++	if (!tcont || !tcont->ets_set || !tcont->ets_offloaded ||
++	    tcont->ets_pending || tcont->ets_refused ||
++	    tcont->ets_handle != opt->handle)
++		return -EOPNOTSUPP;
++
++	return 0;
++}
++
++/**
++ * pon_tc_parent_is_mq() - whether a qdisc sits under the mq at the root
++ * @pdev:	PON device structure
++ * @parent:	the parent handle of the qdisc
++ *
++ * Context: Called with rtnl held.
++ * Return: true when the root qdisc of the PON data interface is an mq and
++ * @parent is one of its classes, false otherwise.
++ */
++static bool pon_tc_parent_is_mq(struct pon_dev *pdev, u32 parent)
++{
++	const struct Qdisc *root = rtnl_dereference(pdev->main_netdev->qdisc);
++
++	return (root->flags & TCQ_F_MQROOT) &&
++	       TC_H_MAJ(root->handle) == TC_H_MAJ(parent);
++}
++
++/**
++ * pon_tc_ets() - offload an ETS qdisc of the PON data interface
++ * @pdev:	PON device structure
++ * @opt:	the qdisc's offload parameters
++ *
++ * The qdisc must sit under mq child N+1, which selects T-CONT index N. A
++ * replace offloads the configuration and keeps it for a later rebind. A
++ * replace the conduit refuses keeps the configuration before it and whether
++ * that one waits for a channel. It marks the T-CONT refused. A destroy
++ * forgets it and takes it off the channel the core offloaded it to, which
++ * is not always the channel the T-CONT has now, when the qdisc has the handle
++ * of the last replace. It then schedules pon_tc_rebind(), because the
++ * scheduler of another T-CONT can wait for that channel. A stats request is
++ * answered by pon_tc_ets_stats().
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ * Return: 0, -EOPNOTSUPP for a qdisc at the root, a replace under another
++ * qdisc than the mq at the root, a command other than replace, destroy and
++ * stats or a scheduler that is not offloaded, -ENOENT when no T-CONT has the
++ * index of a replace or a destroy, or what pon_tc_ets_offload() or
++ * pon_tc_tcont_unload() answered.
++ */
++static int pon_tc_ets(struct pon_dev *pdev, struct tc_ets_qopt_offload *opt)
++{
++	struct pon_tcont *tcont;
++	bool pending;
++	int err;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (opt->parent == TC_H_ROOT || !TC_H_MIN(opt->parent))
++		return -EOPNOTSUPP;
++	if (opt->command == TC_ETS_STATS)
++		return pon_tc_ets_stats(pdev, opt);
++	if (opt->command != TC_ETS_REPLACE && opt->command != TC_ETS_DESTROY)
++		return -EOPNOTSUPP;
++
++	tcont = pon_tcont_find(pdev, TC_H_MIN(opt->parent) - 1);
++	if (!tcont)
++		return -ENOENT;
++
++	if (opt->command == TC_ETS_DESTROY) {
++		if (tcont->ets_handle != opt->handle)
++			return -EOPNOTSUPP;
++
++		tcont->ets_set = false;
++		tcont->ets_pending = false;
++		tcont->ets_refused = false;
++		err = pon_tc_tcont_unload(pdev, tcont);
++		pon_tc_rebind_sched(pdev);
++		return err;
++	}
++
++	if (!pon_tc_parent_is_mq(pdev, opt->parent))
++		return -EOPNOTSUPP;
++
++	pending = tcont->ets_pending;
++	err = pon_tc_ets_offload(pdev, tcont, opt);
++	if (err) {
++		tcont->ets_pending = pending;
++		tcont->ets_refused = true;
++		return err;
++	}
++	tcont->ets = opt->replace_params;
++	tcont->ets.qstats = NULL;
++	tcont->ets_handle = opt->handle;
++	tcont->ets_set = true;
++	tcont->ets_refused = false;
++	return 0;
++}
++
++/**
++ * pon_dev_setup_tc() - offload a qdisc of the PON data interface
++ * @pdev:	PON device structure
++ * @type:	what tc is setting up
++ * @type_data:	the qdisc's offload parameters
++ *
++ * For a driver's ndo_setup_tc. Transmit queue N of the data interface
++ * carries T-CONT index N, so an ETS qdisc under mq child N+1 is the
++ * scheduler of that T-CONT's queues and the conduit's driver programs it
++ * onto the channel the T-CONT is bound to. The core keeps the last
++ * configuration and offloads it again when the T-CONT moves to another
++ * alloc-id, when a T-CONT that had no channel gets one and when a conduit
++ * pairs with the instance. It answers TC_ETS_STATS by that state, so tc
++ * shows the qdisc as offloaded only while the hardware runs it.
++ *
++ * The qdisc layer calls ndo_setup_tc for an ETS qdisc only when the device
++ * advertises NETIF_F_HW_TC, so the driver sets it on the data interface.
++ *
++ * Return: 0, -EOPNOTSUPP for a qdisc or a position that is not offloaded,
++ * -ENOENT when no T-CONT has that index, or the driver's errno.
++ */
++int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
++		     void *type_data)
++{
++	int err;
++
++	if (type != TC_SETUP_QDISC_ETS)
++		return -EOPNOTSUPP;
++
++	ASSERT_RTNL();
++
++	mutex_lock(&pdev->lock);
++	if (!pon_dev_is_registered(pdev) || !pdev->ops->tcont_channel)
++		err = -EOPNOTSUPP;
++	else
++		err = pon_tc_ets(pdev, type_data);
++	mutex_unlock(&pdev->lock);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(pon_dev_setup_tc);
++
++/**
++ * pon_tc_tcont_rebind() - offload the pending scheduler of one T-CONT
++ * @pdev:	PON device structure
++ * @tcont:	the T-CONT
++ *
++ * Offloads the kept ETS configuration again when it waits for a channel.
++ * A failure is logged, because no tc command waits for the result.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ */
++static void pon_tc_tcont_rebind(struct pon_dev *pdev, struct pon_tcont *tcont)
++{
++	struct tc_ets_qopt_offload opt = {
++		.command = TC_ETS_REPLACE,
++	};
++	int err;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (!pon_dev_is_registered(pdev) || !pdev->ops->tcont_channel ||
++	    !tcont->ets_set || !tcont->ets_pending)
++		return;
++
++	opt.replace_params = tcont->ets;
++	err = pon_tc_ets_offload(pdev, tcont, &opt);
++	if (err)
++		netdev_warn(pdev->main_netdev,
++			    "offloading the scheduler of T-CONT %u failed: %d\n",
++			    tcont->cfg.index, err);
++}
++
++/**
++ * pon_tc_stale_destroy() - take the schedulers off the released channels
++ * @pdev:	PON device structure
++ *
++ * Sends TC_ETS_DESTROY for every channel in @pdev->ets_stale that no
++ * T-CONT's scheduler sits on now. A failure is logged, because no tc
++ * command waits for the result.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ */
++static void pon_tc_stale_destroy(struct pon_dev *pdev)
++{
++	unsigned int channel;
++	int err;
++
++	for_each_set_bit(channel, pdev->ets_stale, PON_TX_CHANNELS) {
++		__clear_bit(channel, pdev->ets_stale);
++		err = pon_tc_channel_destroy(pdev, channel);
++		if (err)
++			netdev_warn(pdev->main_netdev,
++				    "removing the scheduler from channel %u failed: %d\n",
++				    channel, err);
++	}
++}
++
++/**
++ * pon_tc_rebind() - bring every scheduler to the channel of its T-CONT
++ * @pdev:	PON device structure
++ *
++ * Takes the schedulers off the released channels, then offloads the
++ * pending scheduler of every T-CONT. Does nothing once
++ * pon_dev_unregister() has begun.
++ *
++ * Context: Runs from @pdev->tc_work, with rtnl and @pdev->lock held.
++ */
++void pon_tc_rebind(struct pon_dev *pdev)
++{
++	struct pon_tcont *tcont;
++
++	if (!pon_dev_is_registered(pdev))
++		return;
++
++	pon_tc_stale_destroy(pdev);
++	list_for_each_entry(tcont, &pdev->tconts, list)
++		pon_tc_tcont_rebind(pdev, tcont);
++}
++
++/**
++ * pon_tc_tcont_release() - a T-CONT gives up its channel
++ * @pdev:	PON device structure
++ * @tcont:	the T-CONT, still on the list
++ *
++ * For a T-CONT that is about to be deleted or whose alloc-id lost its
++ * channel. The caller holds no rtnl, which the
++ * conduit's setup_tc needs. So the channel its scheduler sits on is noted
++ * in @pdev->ets_stale and pon_tc_rebind() takes the scheduler off from
++ * @pdev->tc_work.
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_tc_tcont_release(struct pon_dev *pdev, struct pon_tcont *tcont)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	if (!tcont->ets_offloaded)
++		return;
++
++	tcont->ets_offloaded = false;
++	__set_bit(tcont->ets_channel, pdev->ets_stale);
++	pon_tc_rebind_sched(pdev);
++}
++
++/**
++ * pon_tc_unload() - take every scheduler the core offloaded off its channel
++ * @pdev:	PON device structure
++ *
++ * For pon_dev_unregister(), while the conduit is still paired: once the
++ * instance goes, nothing else takes the schedulers of its T-CONTs off the
++ * conduit's channels.
++ *
++ * Context: Called with rtnl and @pdev->lock held.
++ */
++void pon_tc_unload(struct pon_dev *pdev)
++{
++	struct pon_tcont *tcont;
++	int err;
++
++	lockdep_assert_held(&pdev->lock);
++
++	pon_tc_stale_destroy(pdev);
++	list_for_each_entry(tcont, &pdev->tconts, list) {
++		err = pon_tc_tcont_unload(pdev, tcont);
++		if (err)
++			netdev_warn(pdev->main_netdev,
++				    "removing the scheduler of T-CONT %u failed: %d\n",
++				    tcont->cfg.index, err);
++	}
++}
++
++/**
++ * pon_tc_alloc_bound() - an alloc-id got a channel
++ * @pdev:	PON device structure
++ * @alloc_id:	the alloc-id the driver bound to a channel
++ *
++ * A T-CONT is linked to its alloc-id through the Alloc-ID attribute of the
++ * T-CONT ME, ITU-T G.988 clause 9.2.2. When a T-CONT on @alloc_id has a
++ * scheduler that waits for a channel, this schedules pon_tc_rebind().
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_tc_alloc_bound(struct pon_dev *pdev, u32 alloc_id)
++{
++	struct pon_tcont *tcont;
++
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(tcont, &pdev->tconts, list) {
++		if (tcont->cfg.alloc_id != alloc_id || !tcont->ets_pending)
++			continue;
++
++		pon_tc_rebind_sched(pdev);
++		return;
++	}
++}
++
++/**
++ * pon_tc_conduit_paired() - offload the kept schedulers onto a new conduit
++ * @pdev:	PON device structure
++ *
++ * A conduit that pairs with the instance holds none of its schedulers,
++ * whether it is the first conduit or a replacement. Forgets which channels
++ * the core offloaded to before, marks every kept ETS configuration as
++ * pending and schedules pon_tc_rebind().
++ *
++ * Context: Takes @pdev->lock. Called without it.
++ */
++void pon_tc_conduit_paired(struct pon_dev *pdev)
++{
++	struct pon_tcont *tcont;
++	bool pending = false;
++
++	mutex_lock(&pdev->lock);
++	bitmap_zero(pdev->ets_stale, PON_TX_CHANNELS);
++	list_for_each_entry(tcont, &pdev->tconts, list) {
++		tcont->ets_offloaded = false;
++		if (!tcont->ets_set)
++			continue;
++		tcont->ets_pending = true;
++		pending = true;
++	}
++	mutex_unlock(&pdev->lock);
++
++	if (pending)
++		pon_tc_rebind_sched(pdev);
++}
++
++/**
++ * pon_tc_tcont_unbound() - a T-CONT lost its channel
++ * @pdev:	PON device structure
++ * @tcont:	the T-CONT
++ *
++ * Gives up the channel with pon_tc_tcont_release() and marks the kept
++ * scheduler as pending, so it is offloaded again when the alloc-id of the
++ * T-CONT gets a channel.
++ *
++ * Context: Called with @pdev->lock held.
++ */
++static void pon_tc_tcont_unbound(struct pon_dev *pdev, struct pon_tcont *tcont)
++{
++	pon_tc_tcont_release(pdev, tcont);
++	if (tcont->ets_set)
++		tcont->ets_pending = true;
++}
++
++/**
++ * pon_tc_alloc_unbound() - an alloc-id lost its channel
++ * @pdev:	PON device structure
++ * @alloc_id:	the alloc-id the driver released
++ *
++ * Marks the kept scheduler of every T-CONT on @alloc_id as pending, so it
++ * is offloaded again when the alloc-id gets a channel.
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_tc_alloc_unbound(struct pon_dev *pdev, u32 alloc_id)
++{
++	struct pon_tcont *tcont;
++
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(tcont, &pdev->tconts, list)
++		if (tcont->cfg.alloc_id == alloc_id)
++			pon_tc_tcont_unbound(pdev, tcont);
++}
++
++/**
++ * pon_tc_session_ended() - every alloc-id lost its channel
++ * @pdev:	PON device structure
++ *
++ * For an activation state in which the ONU holds no alloc-id. Marks the kept
++ * scheduler of every T-CONT as pending, as pon_tc_alloc_unbound() does for
++ * one alloc-id.
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_tc_session_ended(struct pon_dev *pdev)
++{
++	struct pon_tcont *tcont;
++
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(tcont, &pdev->tconts, list)
++		pon_tc_tcont_unbound(pdev, tcont);
++}

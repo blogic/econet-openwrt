@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 17:29:23 +0100
+Subject: [PATCH] net: pon: keep a Reboot_ONU request until userspace takes it
+
+The Reboot_ONU message of ITU-T G.9807.1 clause C.11.3.3.19 has no
+acknowledgment and the OLT expects every addressed ONU to act. The
+core reported it as a reboot-req or a mib-reset-req event only.
+pon_nl_notify_event() sends nothing while the state group has no
+listener, so a request that arrived while the OMCI daemon restarted
+was lost and the ONU did not reboot.
+
+Keep the last request in the device. dev-get reports it in the nest
+reboot-pending with the depth, the image and the call condition. The
+depth 0 is the MIB reset of Table C.11.23A. A dev-set with the flag
+reboot-ack makes the core forget the request. The daemon reads dev-get
+when it starts and after a socket overrun, as it does for every other
+level.
+
+An activation edge does not remove the request. The message is valid
+in the states O1 to O3 too (octet 15 of the table), so the request can
+arrive before the ONU is active and no later state revokes it.
+
+KUnit cases cover a kept reboot request, a MIB reset that replaces it
+and an acknowledgment without a pending request.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  61 +++++++++++--
+ Documentation/networking/pon.rst     |  10 +++
+ include/net/pon/types.h              |   5 ++
+ include/uapi/linux/pon.h             |  11 +++
+ net/pon/pon-nl-gen.c                 |   5 +-
+ net/pon/pon_nl.c                     |  62 +++++++++++--
+ net/pon/pon_state.c                  |   9 ++
+ net/pon/tests/nl.c                   | 126 +++++++++++++++++++++++++++
+ 8 files changed, 276 insertions(+), 13 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -327,6 +327,54 @@ attribute-sets:
+         type: u32
+         checks:
+           max: 1
++      -
++        name: reboot-pending
++        doc: |
++          The last Reboot_ONU message of ITU-T G.9807.1 (clause C.11.3.3.19)
++          that the OLT addressed to the ONU and that no userspace took yet.
++          The kernel keeps it because the message has no acknowledgment and
++          the OLT expects the ONU to act: a reboot-req or a mib-reset-req
++          event that no socket received is not lost. Absent while there is
++          none. A dev-set with reboot-ack removes it.
++        type: nest
++        nested-attributes: reboot
++      -
++        name: reboot-ack
++        doc: |
++          In a dev-set request, userspace took the request that
++          reboot-pending reports and the kernel forgets it. A request
++          without a pending Reboot_ONU message changes nothing.
++        type: flag
++  -
++    name: reboot
++    attributes:
++      -
++        name: depth
++        doc: |
++          The reboot depth of the Reboot_ONU message of ITU-T G.9807.1,
++          Table C.11.23A. The depth is 0 for a MIB reset, which the
++          mib-reset-req event reports. It is 1 to 3 for a reboot, which the
++          reboot-req event reports.
++        type: u32
++        checks:
++          max: 3
++      -
++        name: image
++        doc: |
++          Which image to run after the reboot, as the reboot image of the
++          same message defines it: 0 for the image that is committed now, 1
++          for the other one. Absent for the depth 0, where the field has no
++          meaning.
++        type: u32
++        checks:
++          max: 1
++      -
++        name: calls
++        doc: |
++          On which condition the request may run, as the flags of the same
++          message define it.
++        type: u32
++        enum: reboot-calls
+   -
+     name: tcont
+     attributes:
+@@ -950,6 +998,7 @@ operations:
+             - disabled
+             - omcc-ready
+             - offload-block
++            - reboot-pending
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+@@ -958,11 +1007,12 @@ operations:
+       name: dev-set
+       doc: |
+         Set the identity or the disabled state of a PON device, start or stop
+-        its upstream link, or any combination. While the link is enabled, a
+-        mode or a serial number other than the one the device holds is
+-        refused with EBUSY. Another mode is also refused with EBUSY while the
+-        device has a T-CONT, a GEM port or a mapper rule, because the ranges
+-        of their identifiers depend on the mode.
++        its upstream link, take a pending Reboot_ONU message, or any
++        combination. While the link is enabled, a mode or a serial number
++        other than the one the device holds is refused with EBUSY. Another
++        mode is also refused with EBUSY while the device has a T-CONT, a GEM
++        port or a mapper rule, because the ranges of their identifiers depend
++        on the mode.
+         The settings are applied before the link moves.
+       attribute-set: dev
+       flags: [admin-perm]
+@@ -975,6 +1025,7 @@ operations:
+             - registration-id
+             - enable
+             - disabled
++            - reboot-ack
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -634,6 +634,16 @@ becomes usable or unusable. Each type names its arguments, ``depth`` and
+ ``image`` for the reboot request and ``alloc-id`` for the alloc-id events, so
+ a reader does not decode one number two ways.
+ 
++The two requests come from the Reboot_ONU message of G.9807.1 clause
++C.11.3.3.19. The message has no acknowledgment and the OLT expects the ONU to
++act, so an event that no socket received must not be the end of it. The core
++keeps the last request and ``dev-get`` reports it as ``reboot-pending``, with
++the depth, the image and the call condition. The depth 0 is the MIB reset. The
++daemon that acts on the request reads ``dev-get`` when it starts and after a
++socket overrun. It sends ``dev-set`` with ``reboot-ack`` once it took the
++request. The core then forgets it. A new request replaces the one that is
++kept.
++
+ An operation is a ``set`` when it can change an object that already exists
+ and a ``new`` when it can only create one. ``tcont-set`` rebinds a T-CONT,
+ while ``gem-new`` and ``gem-map-new`` refuse an object that exists with other
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -602,6 +602,9 @@ struct pon_conduit_ops {
+  * @mode: active mode, enum pon_mode
+  * @ploam: activation state as the driver last reported it
+  * @omcc_up: the event last sent for the OMCC was omcc-up
++ * @reboot_pending: @reboot_req holds a request that no userspace took yet
++ * @reboot_req: the last reboot-req or mib-reset-req event of the driver,
++ *		which dev-get reports while @reboot_pending is set
+  * @enabled: the upstream link was last started rather than stopped
+  * @alarms: the ONU alarms raised now, one bit per enum pon_alarm, changed
+  *	    with atomic bit operations so that a driver may report from any
+@@ -693,6 +696,8 @@ struct pon_dev {
+ 	enum pon_mode mode;
+ 	enum pon_ploam_state ploam;
+ 	bool omcc_up;
++	bool reboot_pending;
++	struct pon_event reboot_req;
+ 	bool enabled;
+ 	unsigned long alarms;
+ 	struct {
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -171,11 +171,22 @@ enum {
+ 	PON_A_DEV_BCAST_KEY,
+ 	PON_A_DEV_OMCC_READY,
+ 	PON_A_DEV_OFFLOAD_BLOCK,
++	PON_A_DEV_REBOOT_PENDING,
++	PON_A_DEV_REBOOT_ACK,
+ 
+ 	__PON_A_DEV_MAX,
+ 	PON_A_DEV_MAX = (__PON_A_DEV_MAX - 1)
+ };
+ 
++enum {
++	PON_A_REBOOT_DEPTH = 1,
++	PON_A_REBOOT_IMAGE,
++	PON_A_REBOOT_CALLS,
++
++	__PON_A_REBOOT_MAX,
++	PON_A_REBOOT_MAX = (__PON_A_REBOOT_MAX - 1)
++};
++
+ enum {
+ 	PON_A_TCONT_DEV_ID = 1,
+ 	PON_A_TCONT_INDEX,
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -46,13 +46,14 @@ static const struct nla_policy pon_dev_get_nl_policy[PON_A_DEV_ID + 1] = {
+ };
+ 
+ /* PON_CMD_DEV_SET - do */
+-static const struct nla_policy pon_dev_set_nl_policy[PON_A_DEV_DISABLED + 1] = {
++static const struct nla_policy pon_dev_set_nl_policy[PON_A_DEV_REBOOT_ACK + 1] = {
+ 	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[PON_A_DEV_MODE] = NLA_POLICY_MAX(NLA_U32, 2),
+ 	[PON_A_DEV_SERIAL] = NLA_POLICY_EXACT_LEN(8),
+ 	[PON_A_DEV_REGISTRATION_ID] = NLA_POLICY_MAX_LEN(36),
+ 	[PON_A_DEV_ENABLE] = NLA_POLICY_MAX(NLA_U32, 1),
+ 	[PON_A_DEV_DISABLED] = { .type = NLA_FLAG, },
++	[PON_A_DEV_REBOOT_ACK] = { .type = NLA_FLAG, },
+ };
+ 
+ /* PON_CMD_TCONT_GET - do */
+@@ -212,7 +213,7 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.doit		= pon_nl_dev_set_doit,
+ 		.post_doit	= pon_device_unlock,
+ 		.policy		= pon_dev_set_nl_policy,
+-		.maxattr	= PON_A_DEV_DISABLED,
++		.maxattr	= PON_A_DEV_REBOOT_ACK,
+ 		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
+ 	},
+ 	{
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -361,6 +361,46 @@ EXPORT_SYMBOL_IF_KUNIT(pon_device_unlock);
+ 
+ /* Device */
+ 
++/**
++ * pon_nl_reboot_pending_put() - put the pending Reboot_ONU request of a device
++ * @pdev: the PON device
++ * @rsp: the skb to fill
++ *
++ * The depth 0 of ITU-T G.9807.1 Table C.11.23A is the MIB reset, which the
++ * driver reports as mib-reset-req. The reboot image has no meaning for it
++ * and is left out.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, also when no request is pending, or -EMSGSIZE.
++ */
++static int pon_nl_reboot_pending_put(const struct pon_dev *pdev,
++				     struct sk_buff *rsp)
++{
++	const struct pon_event *ev = &pdev->reboot_req;
++	bool reboot = ev->type == PON_EVENT_TYPE_REBOOT_REQ;
++	struct nlattr *nest;
++
++	if (!pdev->reboot_pending)
++		return 0;
++
++	nest = nla_nest_start(rsp, PON_A_DEV_REBOOT_PENDING);
++	if (!nest)
++		return -EMSGSIZE;
++
++	if (nla_put_u32(rsp, PON_A_REBOOT_DEPTH,
++			reboot ? ev->reboot.depth : 0) ||
++	    (reboot &&
++	     nla_put_u32(rsp, PON_A_REBOOT_IMAGE, ev->reboot.image)) ||
++	    nla_put_u32(rsp, PON_A_REBOOT_CALLS, ev->reboot.calls)) {
++		nla_nest_cancel(rsp, nest);
++		return -EMSGSIZE;
++	}
++
++	nla_nest_end(rsp, nest);
++
++	return 0;
++}
++
+ /**
+  * pon_nl_dev_fill() - put one device message into an skb
+  * @pdev: the PON device
+@@ -371,7 +411,8 @@ EXPORT_SYMBOL_IF_KUNIT(pon_device_unlock);
+  * present only when the driver reports it. The disabled flag is present only
+  * in the emergency stop state O7 of ITU-T G.9807.1 Table C.12.1 and G.984.3
+  * clause 10.2.2. The readiness of the OMCC is absent when
+- * pon_dev_omcc_ready() cannot tell it.
++ * pon_dev_omcc_ready() cannot tell it. The pending Reboot_ONU request is
++ * present until userspace takes it.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, or -EMSGSIZE when the message does not fit.
+@@ -424,6 +465,9 @@ pon_nl_dev_fill(struct pon_dev *pdev, struct sk_buff *rsp,
+ 			pon_offload_blocked(pdev)))
+ 		goto err_cancel_msg;
+ 
++	if (pon_nl_reboot_pending_put(pdev, rsp))
++		goto err_cancel_msg;
++
+ 	genlmsg_end(rsp, hdr);
+ 	return 0;
+ 
+@@ -600,15 +644,18 @@ static bool pon_dev_has_objects(const struct pon_dev *pdev)
+  * link is disabled. A start is refused with -ENODATA until the device holds a
+  * serial number, from this request or an earlier one: an ONU answers a serial
+  * number grant with its own serial number (G.9807.1 clause C.11.3.4.1, G.984.3
+- * clause 9.2.4.1) and the driver carries none of its own. A
+- * PON_CMD_DEV_CHANGE_NTF follows once the identity changed, even when the
+- * enable op then fails.
++ * clause 9.2.4.1) and the driver carries none of its own. The reboot-ack flag
++ * makes the core forget the Reboot_ONU request that pon_dev_event() kept. It
++ * needs no op of the driver and is applied before the link moves. A
++ * PON_CMD_DEV_CHANGE_NTF follows once the identity changed or the request
++ * was taken, even when the enable op then fails.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+  * Return: 0, or a negative errno.
+  */
+ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ {
++	bool ack = info->attrs[PON_A_DEV_REBOOT_ACK];
+ 	struct pon_dev *pdev = info->user_ptr[0];
+ 	bool identity, on;
+ 	int err;
+@@ -685,7 +732,7 @@ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ 	identity = id->mode_set || id->serial_set || id->reg_id_set ||
+ 		   id->disabled;
+ 
+-	if (!identity && !info->attrs[PON_A_DEV_ENABLE]) {
++	if (!identity && !ack && !info->attrs[PON_A_DEV_ENABLE]) {
+ 		NL_SET_ERR_MSG(info->extack, "no settings present");
+ 		return -EINVAL;
+ 	}
+@@ -709,10 +756,13 @@ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ 		pon_nl_identity_commit(pdev, id);
+ 	}
+ 
++	if (ack)
++		pdev->reboot_pending = false;
++
+ 	if (info->attrs[PON_A_DEV_ENABLE]) {
+ 		err = pon_dev_enable(pdev, on, info->extack);
+ 		if (err) {
+-			if (identity)
++			if (identity || ack)
+ 				pon_nl_notify_dev(pdev, PON_CMD_DEV_CHANGE_NTF);
+ 			return err;
+ 		}
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -411,6 +411,11 @@ EXPORT_SYMBOL_GPL(pon_dev_state_report);
+  * context afterwards, because the released channel may carry another
+  * alloc-id next. A tcont-alloc event drops none: no flow was offloaded onto
+  * an alloc-id without a channel.
++ *
++ * A reboot-req or a mib-reset-req event is also kept, because the Reboot_ONU
++ * message of ITU-T G.9807.1 clause C.11.3.3.19 has no acknowledgment and the
++ * OLT does not repeat it for a listener that was away. dev-get reports the
++ * last one until userspace takes it with a dev-set.
+  */
+ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
+ {
+@@ -426,6 +431,10 @@ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
+ 		pon_offload_flush_sched(pdev);
+ 		pon_dev_carrier_update(pdev);
+ 		pon_tc_alloc_unbound(pdev, ev->alloc_id);
++	} else if (ev->type == PON_EVENT_TYPE_REBOOT_REQ ||
++		   ev->type == PON_EVENT_TYPE_MIB_RESET_REQ) {
++		pdev->reboot_req = *ev;
++		pdev->reboot_pending = true;
+ 	}
+ 
+ 	pon_nl_notify_event(pdev, ev);
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -2641,6 +2641,129 @@ static void pon_nl_event_mib_reset_test(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, tb[PON_A_EVENT_IMAGE]);
+ }
+ 
++/**
++ * t_reboot_pending() - read the pending Reboot_ONU request with dev-get
++ * @ctx:	the test context
++ *
++ * Return: the nested attributes of reboot-pending, or NULL when dev-get
++ * reports none.
++ */
++static struct nlattr **t_reboot_pending(struct pon_test_ctx *ctx)
++{
++	struct nlattr *tb[PON_A_DEV_MAX + 1];
++	struct nlattr **reboot;
++
++	t_dev_get(ctx, tb);
++	if (!tb[PON_A_DEV_REBOOT_PENDING])
++		return NULL;
++
++	reboot = kunit_kcalloc(ctx->test, PON_A_REBOOT_MAX + 1,
++			       sizeof(*reboot), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(ctx->test, reboot);
++	KUNIT_ASSERT_EQ(ctx->test,
++			nla_parse_nested(reboot, PON_A_REBOOT_MAX,
++					 tb[PON_A_DEV_REBOOT_PENDING], NULL,
++					 NULL), 0);
++
++	return reboot;
++}
++
++/**
++ * t_dev_set_reboot_ack() - send dev-set with the reboot-ack flag
++ * @ctx:	the test context
++ *
++ * Return: what t_request() answered.
++ */
++static int t_dev_set_reboot_ack(struct pon_test_ctx *ctx)
++{
++	struct sk_buff *skb = t_msg(ctx, PON_CMD_DEV_SET);
++
++	KUNIT_ASSERT_EQ(ctx->test, nla_put_flag(skb, PON_A_DEV_REBOOT_ACK), 0);
++
++	return t_request(ctx, skb);
++}
++
++static void pon_nl_reboot_pending_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_event ev = {
++		.type = PON_EVENT_TYPE_REBOOT_REQ,
++		.reboot.depth = T_REBOOT_DEPTH,
++		.reboot.image = T_REBOOT_IMAGE,
++		.reboot.calls = T_REBOOT_CALLS,
++	};
++	struct nlattr **reboot;
++
++	KUNIT_EXPECT_NULL(test, t_reboot_pending(ctx));
++
++	t_event(ctx, &ev);
++	reboot = t_reboot_pending(ctx);
++	KUNIT_ASSERT_NOT_NULL(test, reboot);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, reboot[PON_A_REBOOT_DEPTH]),
++			T_REBOOT_DEPTH);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, reboot[PON_A_REBOOT_IMAGE]),
++			T_REBOOT_IMAGE);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, reboot[PON_A_REBOOT_CALLS]),
++			T_REBOOT_CALLS);
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O1);
++	KUNIT_EXPECT_NOT_NULL(test, t_reboot_pending(ctx));
++
++	KUNIT_ASSERT_EQ(test, pon_test_nl_join(ctx, PON_NLGRP_MGMT), 0);
++	KUNIT_EXPECT_EQ(test, t_dev_set_reboot_ack(ctx), 0);
++	KUNIT_EXPECT_NULL(test, t_reboot_pending(ctx));
++	KUNIT_EXPECT_NOT_NULL(test,
++			      pon_test_nl_ntf(ctx, PON_CMD_DEV_CHANGE_NTF));
++	KUNIT_EXPECT_EQ(test, ctx->identities, 0);
++	KUNIT_EXPECT_EQ(test, ctx->enables, 0);
++}
++
++static void pon_nl_reboot_pending_mib_reset_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_event ev = {
++		.type = PON_EVENT_TYPE_REBOOT_REQ,
++		.reboot.depth = T_REBOOT_DEPTH,
++		.reboot.image = T_REBOOT_IMAGE,
++	};
++	struct nlattr **reboot;
++
++	t_event(ctx, &ev);
++	ev = (struct pon_event){
++		.type = PON_EVENT_TYPE_MIB_RESET_REQ,
++		.reboot.calls = T_REBOOT_CALLS,
++	};
++	t_event(ctx, &ev);
++
++	reboot = t_reboot_pending(ctx);
++	KUNIT_ASSERT_NOT_NULL(test, reboot);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, reboot[PON_A_REBOOT_DEPTH]), 0);
++	KUNIT_EXPECT_NULL(test, reboot[PON_A_REBOOT_IMAGE]);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, reboot[PON_A_REBOOT_CALLS]),
++			T_REBOOT_CALLS);
++}
++
++static void pon_nl_reboot_ack_no_op_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_event ev = {
++		.type = PON_EVENT_TYPE_TCONT_ALLOC,
++		.alloc_id = T_TCONT_ALLOC_ID,
++	};
++
++	pon_test_ops_set(ctx, &pon_test_ops);
++
++	t_event(ctx, &ev);
++	KUNIT_EXPECT_NULL(test, t_reboot_pending(ctx));
++	KUNIT_EXPECT_EQ(test, t_dev_set_reboot_ack(ctx), 0);
++
++	ev = (struct pon_event){ .type = PON_EVENT_TYPE_MIB_RESET_REQ };
++	t_event(ctx, &ev);
++	KUNIT_EXPECT_NOT_NULL(test, t_reboot_pending(ctx));
++	KUNIT_EXPECT_EQ(test, t_dev_set_reboot_ack(ctx), 0);
++	KUNIT_EXPECT_NULL(test, t_reboot_pending(ctx));
++}
++
+ static void pon_nl_alarm_ntf_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4543,6 +4666,9 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_event_alloc_test),
+ 	KUNIT_CASE(pon_nl_event_reboot_test),
+ 	KUNIT_CASE(pon_nl_event_mib_reset_test),
++	KUNIT_CASE(pon_nl_reboot_pending_test),
++	KUNIT_CASE(pon_nl_reboot_pending_mib_reset_test),
++	KUNIT_CASE(pon_nl_reboot_ack_no_op_test),
+ 	KUNIT_CASE(pon_nl_omcc_xgspon_test),
+ 	KUNIT_CASE(pon_nl_omcc_gpon_test),
+ 	KUNIT_CASE(pon_nl_omcc_gpon_reactivation_test),

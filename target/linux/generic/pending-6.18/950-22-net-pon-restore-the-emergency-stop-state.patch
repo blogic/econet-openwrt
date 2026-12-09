@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 1 Oct 2026 10:38:36 +0200
+Subject: [PATCH] net: pon: restore the emergency stop state
+
+The OLT puts an ONU into the emergency stop state O7 with a
+Disable_Serial_Number message. ITU-T G.9807.1 Table C.12.1 has the ONU
+keep that state over a reboot and a power cycle of the ONU. Only the
+OLT takes the ONU out of it again. The kernel has nowhere to keep the
+state, so userspace stores it and hands it back before it starts the
+link.
+
+ITU-T G.984.3 has the same state in clauses 10.2.2 and 11.1.2.
+
+Add the disabled flag to the dev attribute set. dev-get carries it
+while the activation state the driver reported is O7, so a daemon that
+reads the device or watches ploam-ntf learns when to store it. dev-set
+takes it only while the link is not enabled. It answers -EBUSY
+otherwise. In one request with enable the state is applied first, so
+the link starts in O7 with the transmitter off while the ONU listens
+for the OLT to enable it. The flag has no value to clear it with,
+because the host never releases the ONU from the state.
+
+Add the disabled member to struct pon_identity. The core passes it to
+the set_identity callback with the other identity settings. It keeps
+no copy of it: a PON MAC driver enters the state and reports it
+through pon_dev_state_report(), from which dev-get answers. The driver
+needs the flag because the state lives in the MAC: in O7 the ONU keeps
+its transmitter off, so the driver must not start the serial number
+exchange when the link comes up.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 20 +++++++++++++++++---
+ Documentation/networking/pon.rst     | 13 +++++++++++++
+ include/net/pon/types.h              | 10 +++++++++-
+ include/uapi/linux/pon.h             |  1 +
+ net/pon/pon-nl-gen.c                 |  5 +++--
+ net/pon/pon_nl.c                     | 26 ++++++++++++++++++++++----
+ 6 files changed, 65 insertions(+), 10 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -241,6 +241,17 @@ attribute-sets:
+           ITU-T G.988 reports it through the ANI-G managed entity. Absent
+           when the device cannot report it.
+         type: u32
++      -
++        name: disabled
++        doc: |
++          Present when the OLT disabled this ONU, the emergency stop state O7
++          of ITU-T G.9807.1 (Table C.12.1) and G.984.3 (clause 11.1.2), which
++          persists over a reboot and a power cycle of the ONU. The kernel
++          does not store it. Userspace stores it when the activation state
++          enters or leaves O7 and sets it again before it starts the link.
++          Only the OLT takes the ONU out of the state, so dev-set has no way
++          to clear it.
++        type: flag
+   -
+     name: tcont
+     attributes:
+@@ -746,6 +757,7 @@ operations:
+             - max-gems
+             - response-time
+             - enable
++            - disabled
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+@@ -753,9 +765,10 @@ operations:
+     -
+       name: dev-set
+       doc: |
+-        Set the identity of a PON device, start or stop its upstream link, or
+-        any combination. While the link is enabled, a mode or a serial number
+-        other than the one the device holds is refused with EBUSY.
++        Set the identity or the disabled state of a PON device, start or stop
++        its upstream link, or any combination. While the link is enabled, a
++        mode or a serial number other than the one the device holds is
++        refused with EBUSY.
+         The settings are applied before the link moves.
+       attribute-set: dev
+       flags: [admin-perm]
+@@ -767,6 +780,7 @@ operations:
+             - serial
+             - registration-id
+             - enable
++            - disabled
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -465,6 +465,19 @@ alloc-id releases it first.
+ number. The driver carries no serial of its own, so an ONU that has not been
+ provisioned stays silent rather than range under a vendor default.
+ 
++``dev-get`` carries the ``disabled`` flag only while the ONU is in the
++emergency stop state O7, where the OLT puts it with a Disable_Serial_Number
++message and from where only the OLT takes it out again. G.9807.1 and G.984.3
++(clause 11.1.2, DIS) keep that state over a reboot and a power cycle of the
++ONU and the kernel has nowhere to keep it. Userspace therefore stores it when
++the activation state enters or leaves O7 and hands it back in ``dev-set``,
++which takes ``disabled`` only while the link is not enabled and answers
++``-EBUSY`` otherwise. The flag has no value to clear it with: the host restores
++the state and never releases the ONU from it (G.9807.1 Table C.12.1, G.984.3
++clause 10.2.2). In one request with ``enable`` the state is applied first: the
++link starts in O7 with the transmitter off and the ONU listens for the OLT to
++enable it.
++
+ No key material crosses this interface in either direction. ``gem-new`` selects
+ the key ring of each GEM port, as G.988 clause 9.2.3 defines it. The key
+ ring alone decides whether a GEM port is encrypted and in which direction. The
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -67,6 +67,13 @@ struct pon_delayed_work {
+  *	    0x00 bytes to PON_REG_ID_LEN (ITU-T G.9807.1 Table C.11.25)
+  * @serial_set: @serial carries a value
+  * @mode_set: @mode carries a value
++ * @disabled: restore the emergency stop state O7, which userspace keeps
++ *	      over a reboot (ITU-T G.9807.1 Table C.12.1, G.984.3 clause
++ *	      11.1.2). The driver enters the state and reports it through
++ *	      pon_dev_state_report(). Only the OLT takes the ONU out of it, so
++ *	      the core never asks the driver to leave it. The core passes it
++ *	      only while the link is not enabled and keeps no copy of it:
++ *	      dev-get answers from the activation state the driver reported
+  * @reg_id_set: @reg_id carries a value
+  */
+ struct pon_identity {
+@@ -75,6 +82,7 @@ struct pon_identity {
+ 	u8 reg_id[PON_REG_ID_LEN];
+ 	bool serial_set;
+ 	bool mode_set;
++	bool disabled;
+ 	bool reg_id_set;
+ };
+ 
+@@ -600,7 +608,7 @@ struct pon_dev_ops {
+ 
+ 	/**
+ 	 * @set_identity: set the ONU identity and the settings that travel
+-	 *		  with it
++	 *		  with it, the disabled state among them
+ 	 * Only the members whose _set flag is set changed.
+ 	 * Instance lock held.
+ 	 */
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -153,6 +153,7 @@ enum {
+ 	PON_A_DEV_MAX_GEMS,
+ 	PON_A_DEV_ENABLE,
+ 	PON_A_DEV_RESPONSE_TIME,
++	PON_A_DEV_DISABLED,
+ 
+ 	__PON_A_DEV_MAX,
+ 	PON_A_DEV_MAX = (__PON_A_DEV_MAX - 1)
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -46,12 +46,13 @@ static const struct nla_policy pon_dev_get_nl_policy[PON_A_DEV_ID + 1] = {
+ };
+ 
+ /* PON_CMD_DEV_SET - do */
+-static const struct nla_policy pon_dev_set_nl_policy[PON_A_DEV_ENABLE + 1] = {
++static const struct nla_policy pon_dev_set_nl_policy[PON_A_DEV_DISABLED + 1] = {
+ 	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[PON_A_DEV_MODE] = NLA_POLICY_MAX(NLA_U32, 2),
+ 	[PON_A_DEV_SERIAL] = NLA_POLICY_EXACT_LEN(8),
+ 	[PON_A_DEV_REGISTRATION_ID] = NLA_POLICY_MAX_LEN(36),
+ 	[PON_A_DEV_ENABLE] = NLA_POLICY_MAX(NLA_U32, 1),
++	[PON_A_DEV_DISABLED] = { .type = NLA_FLAG, },
+ };
+ 
+ /* PON_CMD_TCONT_GET - do */
+@@ -190,7 +191,7 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.doit		= pon_nl_dev_set_doit,
+ 		.post_doit	= pon_device_unlock,
+ 		.policy		= pon_dev_set_nl_policy,
+-		.maxattr	= PON_A_DEV_ENABLE,
++		.maxattr	= PON_A_DEV_DISABLED,
+ 		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
+ 	},
+ 	{
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -349,7 +349,9 @@ EXPORT_SYMBOL_IF_KUNIT(pon_device_unlock);
+  * @info: the request, or the notification info
+  *
+  * The response time is the ONU response time of ITU-T G.988 clause 9.2.1,
+- * present only when the driver reports it.
++ * present only when the driver reports it. The disabled flag is present only
++ * in the emergency stop state O7 of ITU-T G.9807.1 Table C.12.1 and G.984.3
++ * clause 10.2.2.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, or -EMSGSIZE when the message does not fit.
+@@ -389,6 +391,10 @@ pon_nl_dev_fill(struct pon_dev *pdev, struct sk_buff *rsp,
+ 	if (nla_put_u32(rsp, PON_A_DEV_ENABLE, pdev->enabled))
+ 		goto err_cancel_msg;
+ 
++	if (pdev->ploam == PON_PLOAM_STATE_O7 &&
++	    nla_put_flag(rsp, PON_A_DEV_DISABLED))
++		goto err_cancel_msg;
++
+ 	genlmsg_end(rsp, hdr);
+ 	return 0;
+ 
+@@ -526,8 +532,10 @@ static bool pon_nl_serial_same(const struct pon_dev *pdev,
+  * other than the one the device holds is refused: the OLT addresses the ONU
+  * by its serial number (G.9807.1 clause C.11.2.6.1). The serial number of
+  * eight 0x00 bytes is refused, since G.9807.1 Table C.11.23A uses it to
+- * address every ONU. A PON_CMD_DEV_CHANGE_NTF follows once the
+- * identity changed, even when the enable op then fails.
++ * address every ONU. The disabled setting restores the emergency stop state
++ * O7 of G.9807.1 Table C.12.1 (which persists over a reboot) and is accepted
++ * only while the link is disabled. A PON_CMD_DEV_CHANGE_NTF follows
++ * once the identity changed, even when the enable op then fails.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+  * Return: 0, or a negative errno.
+@@ -585,8 +593,18 @@ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ 		nla_memcpy(id->reg_id, reg_id, PON_REG_ID_LEN);
+ 		id->reg_id_set = true;
+ 	}
++	if (info->attrs[PON_A_DEV_DISABLED]) {
++		if (pdev->enabled) {
++			NL_SET_ERR_MSG_ATTR(info->extack,
++					    info->attrs[PON_A_DEV_DISABLED],
++					    "the disabled state cannot change while the link is enabled");
++			return -EBUSY;
++		}
++		id->disabled = true;
++	}
+ 
+-	identity = id->mode_set || id->serial_set || id->reg_id_set;
++	identity = id->mode_set || id->serial_set || id->reg_id_set ||
++		   id->disabled;
+ 
+ 	if (!identity && !info->attrs[PON_A_DEV_ENABLE]) {
+ 		NL_SET_ERR_MSG(info->extack, "no settings present");

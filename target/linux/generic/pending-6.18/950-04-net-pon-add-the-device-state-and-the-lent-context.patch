@@ -1,0 +1,1200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Tue, 29 Sep 2026 10:29:00 +0200
+Subject: [PATCH] net: pon: add the device state and the lent context
+
+The core lends a MAC driver its serialized context: one work item per
+instance on system_highpri_wq and the instance lock, which the netlink
+handlers take in their pre_doit. A PON MAC signals PLOAM messages and
+PHY edges in hard interrupt context, while its state machine sleeps. The
+driver queues a pon_work from its interrupt handler. The handler runs
+with the lock held, so a PLOAM transition never interleaves with a
+netlink transaction. An item queued after pon_dev_unregister() is
+dropped, since nothing drains the list again.
+
+The core owns the activation state. The driver runs the state machine
+and reports the state it reached through pon_dev_state_report(). The
+core validates the edge against ITU-T G.9807.1 Table C.12.4,
+publishes it and warns about an illegal edge instead of hiding it. The
+carrier changes before the notification goes out, so a daemon that
+reads both sees a netdev that agrees with the state. The driver reports
+the assignment and the release of an alloc-id through pon_dev_event().
+The PON network devices have a carrier in O5 and O6 while a GEM port
+rides a bound alloc-id and the conduit is paired and up.
+
+One edge table serves every mode. A G.984.3 ONU ranges in O3, where
+G.9807.1 merges O2 and O3 into one state, so the table permits O2 to
+O3, O3 to O4 and O2 to O4 alike. The check catches an edge that no mode
+has, not a departure from the text of one mode. O1 is reachable from
+every state. O7 is reachable from O1 to O5 but not from O6. It leaves
+only for O1.
+
+Each published edge gets one info line in the kernel log, for example
+"pon0: PLOAM state O5 -> O6".
+
+types.h and functions.h carry the whole contract between the core and a
+driver, so the files that follow add code and no declaration a driver
+sees. The contract states that the conduit's driver sends an OMCI PDU
+on a transmit path that no data frame shares. The omci_xmit op of the
+MAC driver picks the queue of the PDU.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/net/pon.h           |  14 ++
+ include/net/pon/functions.h |  97 ++++++++
+ include/net/pon/types.h     | 437 ++++++++++++++++++++++++++++++++++++
+ net/pon/pon.h               | 224 ++++++++++++++++++
+ net/pon/pon_state.c         | 243 ++++++++++++++++++++
+ net/pon/pon_work.c          | 111 +++++++++
+ 6 files changed, 1126 insertions(+)
+ create mode 100644 include/net/pon.h
+ create mode 100644 include/net/pon/functions.h
+ create mode 100644 include/net/pon/types.h
+ create mode 100644 net/pon/pon.h
+ create mode 100644 net/pon/pon_state.c
+ create mode 100644 net/pon/pon_work.c
+
+--- /dev/null
++++ b/include/net/pon.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#ifndef __NET_PON_ALL_H
++#define __NET_PON_ALL_H
++
++#include <uapi/linux/pon.h>
++#include <net/pon/ploam.h>
++#include <net/pon/types.h>
++#include <net/pon/functions.h>
++
++/* Do not add any code here. Put it in the sub-headers instead. */
++
++#endif /* __NET_PON_ALL_H */
+--- /dev/null
++++ b/include/net/pon/functions.h
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#ifndef __NET_PON_FUNCTIONS_H
++#define __NET_PON_FUNCTIONS_H
++
++#include <linux/netdevice.h>
++#include <linux/rcupdate.h>
++#include <net/pon/types.h>
++
++#if IS_ENABLED(CONFIG_PON)
++
++void pon_work_queue(struct pon_dev *pdev, struct pon_work *work);
++
++/**
++ * pon_work_init() - prepare a work item
++ * @work: the item
++ * @func: the handler pon_work_queue() runs
++ *
++ * Call once before the item is first queued.
++ */
++static inline void pon_work_init(struct pon_work *work, pon_work_func_t func)
++{
++	INIT_LIST_HEAD(&work->entry);
++	work->func = func;
++}
++
++struct pon_dev *pon_dev_create(struct net_device *netdev,
++			       struct device *parent,
++			       const struct pon_dev_ops *ops,
++			       const struct pon_dev_caps *caps,
++			       enum pon_mode mode, void *priv_ptr);
++void pon_dev_unregister(struct pon_dev *pdev);
++void pon_dev_put(struct pon_dev *pdev);
++
++int pon_dev_state_report(struct pon_dev *pdev,
++			 enum pon_ploam_state state);
++void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev);
++enum pon_rx_result pon_dev_rx(struct pon_dev *pdev, struct sk_buff *skb,
++			      const struct pon_rx_info *info);
++int pon_dev_map_gem(struct pon_dev *pdev, const struct sk_buff *skb,
++		    u16 *gem_id);
++
++int pon_conduit_register(struct net_device *conduit,
++			 const struct pon_conduit_ops *ops);
++void pon_conduit_unregister(struct net_device *conduit);
++enum pon_rx_result pon_conduit_rx(struct net_device *conduit,
++				  struct sk_buff *skb,
++				  const struct pon_rx_info *info);
++int pon_conduit_xmit(struct pon_dev *pdev, struct sk_buff *skb,
++		     const struct pon_tx_info *info);
++int pon_conduit_addr_set(struct pon_dev *pdev, const u8 *addr);
++int pon_conduit_mtu_set(struct pon_dev *pdev, const struct net_device *dev,
++			unsigned int mtu);
++
++/**
++ * netdev_uses_pon() - whether a network device belongs to a PON MAC
++ * @dev: the network device
++ *
++ * True for the PON data interface, for a GEM network device, for a
++ * gem-mapper network device and for a conduit that is paired with a PON
++ * MAC.
++ *
++ * Return: true when @dev points at a PON instance.
++ */
++static inline bool netdev_uses_pon(const struct net_device *dev)
++{
++	return rcu_access_pointer(dev->pon_dev);
++}
++
++#else /* CONFIG_PON */
++
++static inline int pon_conduit_register(struct net_device *conduit,
++				       const struct pon_conduit_ops *ops)
++{
++	return -ENOENT;
++}
++
++static inline void pon_conduit_unregister(struct net_device *conduit)
++{
++}
++
++static inline enum pon_rx_result pon_conduit_rx(struct net_device *conduit,
++						struct sk_buff *skb,
++						const struct pon_rx_info *info)
++{
++	return PON_RX_UNCLAIMED;
++}
++
++static inline bool netdev_uses_pon(const struct net_device *dev)
++{
++	return false;
++}
++
++#endif /* CONFIG_PON */
++
++#endif /* __NET_PON_FUNCTIONS_H */
+--- /dev/null
++++ b/include/net/pon/types.h
+@@ -0,0 +1,437 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#ifndef __NET_PON_TYPES_H
++#define __NET_PON_TYPES_H
++
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/refcount.h>
++#include <linux/skbuff.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/xarray.h>
++#include <net/pon/ploam.h>
++#include <uapi/linux/pon.h>
++
++struct netlink_ext_ack;
++struct pon_conduit;
++struct pon_dev;
++struct pon_work;
++
++typedef void (*pon_work_func_t)(struct pon_dev *pdev, struct pon_work *work);
++
++/**
++ * struct pon_work - a work item that runs in the instance's context
++ * @entry: link in the instance's work list
++ * @func: what to run
++ *
++ * The core lends a driver its serialized context. The handler runs on
++ * system_highpri_wq with the instance lock held, so it may sleep and it
++ * cannot interleave with a netlink transaction.
++ */
++struct pon_work {
++	struct list_head entry;
++	pon_work_func_t func;
++};
++
++#define PON_SERIAL_LEN		PON_PLOAM_SN_LEN
++#define PON_REG_ID_LEN		PON_PLOAM_REG_ID_LEN
++
++/**
++ * struct pon_identity - what dev-set delivers, identity and the settings
++ *			 that travel with it
++ * @mode: requested operating mode, enum pon_mode
++ * @serial: serial number, 4 ASCII vendor id then 4 vendor specific bytes
++ * @reg_id: registration id used for XG(S)-PON authentication, padded with
++ *	    0x00 bytes to PON_REG_ID_LEN (ITU-T G.9807.1 Table C.11.25)
++ * @serial_set: @serial carries a value
++ * @mode_set: @mode carries a value
++ * @reg_id_set: @reg_id carries a value
++ */
++struct pon_identity {
++	enum pon_mode mode;
++	u8 serial[PON_SERIAL_LEN];
++	u8 reg_id[PON_REG_ID_LEN];
++	bool serial_set;
++	bool mode_set;
++	bool reg_id_set;
++};
++
++/**
++ * struct pon_tcont_cfg - one T-CONT binding
++ * @index: T-CONT index in the device, 0 based
++ * @alloc_id: alloc-id assigned by the OLT
++ */
++struct pon_tcont_cfg {
++	u16 index;
++	u16 alloc_id;
++};
++
++/**
++ * struct pon_gem_cfg - one GEM port
++ * @id: GEM port id assigned by the OLT
++ * @dir: direction, enum pon_gem_dir
++ * @tcont_index: T-CONT the upstream half rides, valid when @tcont_valid
++ * @alloc_id: alloc-id of that T-CONT, resolved by the core, 0 when
++ *	@tcont_valid is false
++ * @key_ring: encryption key ring, enum pon_gem_key_ring (ITU-T G.988
++ *	clause 9.2.3), never broadcast
++ * @tcont_valid: @tcont_index carries a value. A downstream broadcast GEM
++ *	carries none
++ */
++struct pon_gem_cfg {
++	u16 id;
++	enum pon_gem_dir dir;
++	u16 tcont_index;
++	u16 alloc_id;
++	enum pon_gem_key_ring key_ring;
++	bool tcont_valid;
++};
++
++#define PON_MAP_PBITS	8
++
++/**
++ * struct pon_gem_map_cfg - one rule of an 802.1p mapper
++ * @gem_id: GEM port the frames of @pbit map to
++ * @pbit: the P-bit the rule maps, 0 to 7
++ * @ifindex: the gem-mapper network device the rule belongs to, 0 for the
++ *	     mapper of the data interface
++ *
++ * ITU-T G.988 clause 9.3.10. A mapper holds at most one rule per P-bit.
++ */
++struct pon_gem_map_cfg {
++	u16 gem_id;
++	u8 pbit;
++	int ifindex;
++};
++
++/**
++ * struct pon_map_table - the GEM port of each P-bit of one 802.1p mapper
++ * @gem: the GEM port id of each P-bit, 0 when no rule maps it. Written with
++ *	 the instance lock held, read without it on the transmit path
++ */
++struct pon_map_table {
++	u16 gem[PON_MAP_PBITS];
++};
++
++/**
++ * enum pon_event_type - what a driver reports through pon_dev_event()
++ * @PON_EVENT_TYPE_TCONT_ALLOC: the OLT assigned an alloc-id with the
++ *	Assign_Alloc-ID message of ITU-T G.9807.1 clause C.11.3.3.7 and the
++ *	driver bound it to a transmit channel
++ * @PON_EVENT_TYPE_TCONT_DEALLOC: the OLT deallocated the alloc-id with the
++ *	same message and the driver released its channel. The GEM ports that
++ *	ride it carry no upstream traffic until the OLT assigns it again
++ */
++enum pon_event_type {
++	PON_EVENT_TYPE_TCONT_ALLOC,
++	PON_EVENT_TYPE_TCONT_DEALLOC,
++};
++
++/**
++ * struct pon_event - a discrete event a driver reports
++ * @type: what happened, enum pon_event_type
++ * @alloc_id: the alloc-id the OLT allocated or deallocated
++ */
++struct pon_event {
++	enum pon_event_type type;
++	u32 alloc_id;
++};
++
++/**
++ * struct pon_dev_caps - what the device supports
++ * @modes: bitmask of enum pon_mode the hardware can run
++ * @max_tconts: number of T-CONTs
++ * @max_gems: number of GEM ports userspace can create, not counting the
++ *	      GEM port of the OMCC, which the driver holds itself
++ * @own_dma: the MAC receives and sends its frames itself, so no conduit is
++ *	     paired with it and the carrier of the PON network devices does
++ *	     not wait for one
++ */
++struct pon_dev_caps {
++	u32 modes;
++	u16 max_tconts;
++	u16 max_gems;
++	bool own_dma;
++};
++
++/**
++ * struct pon_tx_info - what the conduit needs to send one frame
++ * @gem_id: the GEM port id the frame goes out on
++ * @channel: the transmit channel the MAC driver bound the T-CONT to, valid
++ *	     when not @oam. The core carries it between the two drivers and
++ *	     does not interpret it
++ * @queue: the queue within that channel, valid when not @oam
++ * @mic_index: which OMCI integrity key signs the PDU, valid when @oam
++ * @oam: the frame is an OMCI PDU rather than an Ethernet frame
++ */
++struct pon_tx_info {
++	u16 gem_id;
++	u8 channel;
++	u8 queue;
++	u8 mic_index;
++	bool oam;
++};
++
++/**
++ * struct pon_rx_info - what the conduit learned from the receive descriptor
++ * @gem_id: the GEM port id the frame arrived on
++ * @oam: the frame is an OMCI PDU
++ * @mic_unchecked: the MAC did not verify the integrity of the PDU, valid when
++ *		   @oam
++ */
++struct pon_rx_info {
++	u16 gem_id;
++	bool oam;
++	bool mic_unchecked;
++};
++
++/**
++ * enum pon_rx_result - what the core did with a received frame
++ * @PON_RX_UNCLAIMED: no PON MAC owns the conduit, the frame stays the
++ *		      conduit's
++ * @PON_RX_CONSUMED: the core took the frame, an OMCI PDU or a drop
++ * @PON_RX_DELIVER: the frame belongs to a PON network device, now skb->dev,
++ *		    for the caller to deliver
++ */
++enum pon_rx_result {
++	PON_RX_UNCLAIMED,
++	PON_RX_CONSUMED,
++	PON_RX_DELIVER,
++};
++
++/**
++ * struct pon_conduit_ops - what the Ethernet driver does for a PON MAC
++ * @xmit: queue one frame on the conduit's rings with a descriptor built from
++ *	  @info. Consumes the skb whatever it returns, as the gem_xmit callback
++ *	  of a PON MAC driver does. Returns 0 once the frame is queued, or a
++ *	  negative errno, -EBUSY when the ring is full. Called under
++ *	  rcu_read_lock() with bottom halves disabled, from every PON network
++ *	  device and the OMCI channel at once and without the conduit's own
++ *	  transmit lock, so the driver locks its ring itself.
++ *	  The driver sends an OMCI PDU (@info->oam) on a transmit path of its
++ *	  own: no data frame waits in its queue or its ring, so the OMCI
++ *	  reaches the OLT ahead of the data whatever the qdiscs of the PON
++ *	  network devices say.
++ */
++struct pon_conduit_ops {
++	int (*xmit)(struct net_device *conduit, struct sk_buff *skb,
++		    const struct pon_tx_info *info);
++};
++
++/**
++ * struct pon_dev - one PON MAC
++ * @main_netdev: the PON data interface
++ * @conduit: the Ethernet device whose rings carry the frames and what its
++ *	     driver does for the MAC, published as one pointer once the driver
++ *	     has registered it, read under RCU, written under pon_devs_lock
++ * @conduit_tracker: the reference held on the Ethernet device of @conduit
++ * @parent: the MAC's device, which every interface the core creates
++ *	    parents onto and whose firmware node a conduit names
++ * @ops: driver callbacks, NULL once the driver has unregistered. The
++ *	 transmit paths read it once with READ_ONCE() inside an RCU read side
++ *	 section, which pon_dev_unregister() waits out after the store of
++ *	 NULL, so the callbacks they reach are still the driver's
++ * @caps: device capabilities
++ * @drv_priv: driver priv pointer
++ * @lock: instance lock and the driver's upcalls. It protects every field
++ *	  below it, with these exceptions. @conduit is @pon_devs_lock's. The
++ *	  OMCI fields name their own rules. @ploam and @going_away are
++ *	  written under the lock and read without it through READ_ONCE()
++ * @refcnt: reference count for the instance
++ * @id: instance id
++ * @mode: active mode, enum pon_mode
++ * @ploam: activation state as the driver last reported it
++ * @enabled: the upstream link was last started rather than stopped
++ * @omci_portid: netlink port id of the socket that owns the OMCI channel, 0
++ *		 when none does, changed with cmpxchg, because a socket that
++ *		 closes gives it up without the lock
++ * @omci_rxq: OMCI PDUs from the OLT in the order they arrived, waiting for
++ *	      the instance's context. Each one is marked when the MAC passed
++ *	      it up unchecked
++ * @omci_rx_work: has the driver verify the unchecked PDUs of @omci_rxq and
++ *		  hands every PDU to the owner of the OMCI channel
++ * @identity: the serial number as dev-set last delivered it, which dev-get
++ *	      reports. The registration id goes to the driver and is not kept
++ * @identity.serial: serial number, valid when @identity.serial_set
++ * @identity.serial_set: dev-set delivered a serial number
++ * @tconts: bound T-CONTs, struct pon_tcont
++ * @gems: GEM port objects, struct pon_gem
++ * @gem_maps: 802.1p mapper rules of every mapper, struct pon_gem_map
++ * @map: the 802.1p mapper of @main_netdev
++ * @gem_netdevs: GEM port id to its network device, read under RCU on receive
++ * @mapper_netdevs: ifindex to its gem-mapper network device, read under RCU
++ *		    by the conduit's MTU
++ * @gem_mappers: GEM port id to the gem-mapper network device whose rules name
++ *		 it, read under RCU on receive
++ * @work: the single worker that drains @work_list
++ * @work_list: work items waiting for the instance's context
++ * @work_lock: guards @work_list, taken from hard interrupt
++ * @going_away: set on the unregister path, so a work item already past its
++ *		scheduling point does not reach a driver that is leaving
++ * @rcu: RCU head for freeing the structure
++ */
++struct pon_dev {
++	struct net_device *main_netdev;
++	struct pon_conduit __rcu *conduit;
++	netdevice_tracker conduit_tracker;
++	struct device *parent;
++
++	const struct pon_dev_ops *ops;
++	const struct pon_dev_caps *caps;
++	void *drv_priv;
++
++	/* guards every field below and the driver's upcalls */
++	struct mutex lock;
++	refcount_t refcnt;
++
++	u32 id;
++	enum pon_mode mode;
++	enum pon_ploam_state ploam;
++	bool enabled;
++	struct {
++		u8 serial[PON_SERIAL_LEN];
++		bool serial_set;
++	} identity;
++
++	struct list_head tconts;
++	struct list_head gems;
++	struct list_head gem_maps;
++	struct pon_map_table map;
++	struct xarray gem_netdevs;
++	struct xarray mapper_netdevs;
++	struct xarray gem_mappers;
++
++	struct work_struct work;
++	struct list_head work_list;
++	/* guards @work_list, taken from hard interrupt */
++	spinlock_t work_lock;
++
++	u32 omci_portid;
++	struct sk_buff_head omci_rxq;
++	struct pon_work omci_rx_work;
++	bool going_away;
++
++	struct rcu_head rcu;
++};
++
++/**
++ * struct pon_dev_ops - netdev driver facing PON callbacks
++ *
++ * tcont_set, tcont_clear, gem_add, gem_del and omci_xmit are mandatory. The
++ * others may be NULL and the core then answers -EOPNOTSUPP.
++ *
++ * Every callback runs in process context and may sleep, except where its own
++ * description says otherwise. The ones that configure or read the device run
++ * with the instance lock held, from a netlink handler or from the instance's
++ * work, so a driver sees them one at a time and never interleaved with its
++ * own pon_work handlers. The datapath callbacks run without the lock.
++ */
++struct pon_dev_ops {
++	/**
++	 * @enable: start or stop the ONU upstream link
++	 * Instance lock held.
++	 */
++	int (*enable)(struct pon_dev *pdev, bool on,
++		      struct netlink_ext_ack *extack);
++
++	/**
++	 * @set_identity: set the ONU identity and the settings that travel
++	 *		  with it
++	 * Only the members whose _set flag is set changed.
++	 * Instance lock held.
++	 */
++	int (*set_identity)(struct pon_dev *pdev,
++			    const struct pon_identity *id,
++			    struct netlink_ext_ack *extack);
++
++	/**
++	 * @tcont_set: bind an alloc-id to a T-CONT, or rebind it
++	 * Instance lock held.
++	 */
++	int (*tcont_set)(struct pon_dev *pdev,
++			 const struct pon_tcont_cfg *cfg,
++			 struct netlink_ext_ack *extack);
++
++	/**
++	 * @tcont_clear: release a T-CONT
++	 * The core passes the stored binding. Instance lock held.
++	 */
++	int (*tcont_clear)(struct pon_dev *pdev,
++			   const struct pon_tcont_cfg *cfg,
++			   struct netlink_ext_ack *extack);
++
++	/**
++	 * @tcont_channel: the conduit transmit channel a T-CONT is bound to,
++	 *		   optional. The core asks it for the carrier, which is
++	 *		   up while a GEM port rides a T-CONT with a channel.
++	 *		   Without it the carrier rises with the first GEM
++	 *		   port. Return the channel, -ENOLINK while the OLT has
++	 *		   not assigned the alloc-id and the T-CONT has no
++	 *		   channel yet, or another negative errno. The default
++	 *		   alloc-id has a channel once the ONU-ID is assigned.
++	 *		   Instance lock held. rtnl is held by some callers and
++	 *		   not by others, so the driver must not rely on it.
++	 */
++	int (*tcont_channel)(struct pon_dev *pdev,
++			     const struct pon_tcont_cfg *cfg);
++
++	/**
++	 * @gem_add: create a GEM port
++	 *
++	 * Must also succeed for a GEM port the driver already holds and
++	 * re-program it, which a T-CONT that moves to another alloc-id
++	 * needs. The driver keeps a GEM port across a loss of the link and
++	 * a new activation, as ITU-T G.9807.1 clause C.6.1.5.8 has the ONU
++	 * keep it. A GEM port whose alloc-id has no channel yet is held and
++	 * carries nothing until the OLT assigns the alloc-id. Instance lock
++	 * held.
++	 */
++	int (*gem_add)(struct pon_dev *pdev, const struct pon_gem_cfg *cfg,
++		       struct netlink_ext_ack *extack);
++
++	/**
++	 * @gem_del: destroy a GEM port
++	 * Instance lock held.
++	 */
++	int (*gem_del)(struct pon_dev *pdev, u16 gem_id,
++		       struct netlink_ext_ack *extack);
++
++	/**
++	 * @gem_xmit: send one frame on a GEM port, optional. Consumes the skb
++	 *	      whatever it returns. Without it a GEM network device and a
++	 *	      gem-mapper network device drop what they are given. Runs
++	 *	      from ndo_start_xmit of such a device, without the instance
++	 *	      lock. A concurrent gem_del is the driver's to order.
++	 */
++	int (*gem_xmit)(struct pon_dev *pdev, u16 gem_id, struct sk_buff *skb);
++
++	/**
++	 * @omci_xmit: send one OMCI PDU to the OLT
++	 * The skb carries the bare PDU, validated by the core. The driver
++	 * picks the transmit queue of the PDU, so that no setting from
++	 * userspace or tc can delay the OMCI channel behind data. The driver
++	 * consumes the skb on success and on failure. Runs from the omci-tx
++	 * netlink handler, with the instance lock held and bottom halves
++	 * disabled.
++	 */
++	int (*omci_xmit)(struct pon_dev *pdev, struct sk_buff *skb);
++
++	/**
++	 * @omci_verify: check the integrity of a received OMCI PDU that the
++	 *		 MAC passed up unchecked, optional. The skb is linear
++	 *		 and ends with the 4 byte MIC, which the driver checks
++	 *		 with its OMCI integrity key and strips on success
++	 *		 (ITU-T G.9807.1 clause C.15.7.2). The check is the
++	 *		 driver's because the key never reaches the core.
++	 *		 Return 0 to deliver it, a negative errno to drop it.
++	 *		 Without it such a PDU is dropped. Runs in the
++	 *		 instance's context with the lock held and may sleep.
++	 */
++	int (*omci_verify)(struct pon_dev *pdev, struct sk_buff *skb);
++
++};
++
++#endif /* __NET_PON_TYPES_H */
+--- /dev/null
++++ b/net/pon/pon.h
+@@ -0,0 +1,224 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#ifndef __PON_PON_H
++#define __PON_PON_H
++
++#include <linux/list.h>
++#include <linux/lockdep.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <linux/xarray.h>
++#include <net/pon.h>
++#include <net/rtnetlink.h>
++
++#define PON_GEM_KIND		"gem"
++#define PON_MAPPER_KIND		"gem-mapper"
++
++extern struct xarray pon_devs;
++extern struct mutex pon_devs_lock;
++
++/**
++ * struct pon_tcont - one T-CONT of an instance
++ * @list:	entry in the instance's @tconts list
++ * @cfg:	the configuration tcont-set last stored
++ */
++struct pon_tcont {
++	struct list_head list;
++	struct pon_tcont_cfg cfg;
++};
++
++/**
++ * struct pon_gem - one GEM port of an instance
++ * @list:	entry in the instance's @gems list
++ * @cfg:	the configuration gem-new stored
++ * @gem_netdev:	the GEM port's network device, or NULL when it has none
++ */
++struct pon_gem {
++	struct list_head list;
++	struct pon_gem_cfg cfg;
++	struct net_device *gem_netdev;
++};
++
++/**
++ * struct pon_gem_map - one rule of an 802.1p mapper
++ * @list:	entry in the instance's @gem_maps list
++ * @cfg:	what the rule matches on and the GEM port it selects
++ *
++ * One P-bit of a mapper, kept for the dumps and the notifications.
++ */
++struct pon_gem_map {
++	struct list_head list;
++	struct pon_gem_map_cfg cfg;
++};
++
++/**
++ * struct pon_link_priv - the start of the private data of every PON link
++ * @pdev:	the instance, set once the link is attached. The link holds a
++ *		reference on it until the link is freed
++ *
++ * The GEM and the gem-mapper network devices keep it first, so that the
++ * operations they share find the instance.
++ */
++struct pon_link_priv {
++	struct pon_dev *pdev;
++};
++
++struct pon_tcont *pon_tcont_find(struct pon_dev *pdev, u16 index);
++struct pon_gem *pon_gem_find(struct pon_dev *pdev, u16 gem_id);
++int pon_gem_channel(struct pon_dev *pdev, const struct pon_gem *gem);
++struct pon_gem_map *pon_gem_map_find(struct pon_dev *pdev,
++				     const struct pon_gem_map_cfg *cfg);
++
++void pon_work_worker(struct work_struct *work);
++void pon_work_drain(struct pon_dev *pdev);
++
++void pon_nl_obj_gen_inc(void);
++void pon_nl_notify_dev(struct pon_dev *pdev, u32 cmd);
++void pon_nl_notify_ploam(struct pon_dev *pdev);
++void pon_nl_notify_tcont(struct pon_dev *pdev, struct pon_tcont *tcont,
++			 u32 cmd);
++void pon_nl_notify_gem(struct pon_dev *pdev, struct pon_gem *gem, u32 cmd);
++void pon_nl_notify_gem_map(struct pon_dev *pdev, struct pon_gem_map *map,
++			   u32 cmd);
++
++void pon_dev_carrier_update(struct pon_dev *pdev);
++
++/**
++ * struct pon_omci_hdr - the header of an OMCI PDU
++ * @tci:	the transaction correlation identifier
++ * @msg_type:	the message type
++ * @dev_id:	the device identifier, which selects the baseline or the
++ *		extended format
++ * @me_class:	the managed entity class
++ * @me_instance: the managed entity instance
++ * @contents_len: the message contents length of the extended format
++ *
++ * ITU-T G.988 Table 11.2-2. The baseline format of Table 11.2-1 shares the
++ * first eight bytes and has no length field.
++ */
++struct pon_omci_hdr {
++	__be16 tci;
++	u8 msg_type;
++	u8 dev_id;
++	__be16 me_class;
++	__be16 me_instance;
++	__be16 contents_len;
++};
++
++/* ITU-T G.988 clause 11.2.5: a PDU is at most 1980 bytes, its 4 byte MIC
++ * included.
++ */
++#define PON_OMCI_PDU_MAX_LEN	1980
++#define PON_OMCI_MIC_LEN	4
++#define PON_OMCI_MIN_LEN	sizeof(struct pon_omci_hdr)
++#define PON_OMCI_MAX_LEN	(PON_OMCI_PDU_MAX_LEN - PON_OMCI_MIC_LEN)
++#define PON_OMCI_QUEUE_MAX	512
++
++void pon_omci_init(struct pon_dev *pdev);
++void pon_omci_destroy(struct pon_dev *pdev);
++void pon_omci_conduit_rx(struct pon_dev *pdev, struct sk_buff *skb,
++			 bool unverified);
++int pon_omci_xmit(struct pon_dev *pdev, const void *pdu, unsigned int len,
++		  struct netlink_ext_ack *extack);
++int pon_omci_register(struct pon_dev *pdev, u32 portid);
++int pon_omci_notifier_register(void);
++void pon_omci_notifier_unregister(void);
++int pon_nl_omci_ntf(struct pon_dev *pdev, const struct sk_buff *skb);
++
++bool pon_conduit_attach(struct pon_dev *pdev);
++void pon_conduit_detach(struct pon_dev *pdev);
++void pon_conduit_sync(struct pon_dev *pdev);
++bool pon_conduit_running(struct pon_dev *pdev);
++int pon_conduit_notifier_register(void);
++void pon_conduit_notifier_unregister(void);
++
++int pon_gem_link_register(void);
++void pon_gem_link_unregister(void);
++void pon_gem_netdevs_unregister(struct pon_dev *pdev);
++int pon_gem_netdev_id(const struct net_device *dev, u16 *gem_id);
++
++typedef int (*pon_link_check_t)(struct pon_dev *pdev, struct net_device *dev,
++				const struct net_device *lower,
++				struct nlattr **data,
++				struct netlink_ext_ack *extack);
++typedef int (*pon_link_attach_t)(struct pon_dev *pdev, struct net_device *dev,
++				 const struct net_device *lower,
++				 struct netlink_ext_ack *extack);
++typedef void (*pon_link_detach_t)(struct pon_dev *pdev,
++				  struct net_device *dev);
++
++netdev_tx_t pon_link_xmit(struct net_device *dev, u16 gem_id,
++			  struct sk_buff *skb);
++int pon_link_get_iflink(const struct net_device *dev);
++int pon_link_change_mtu(struct net_device *dev, int mtu);
++void pon_link_dev_setup(struct net_device *dev,
++			const struct net_device_ops *ops);
++int pon_link_validate(struct nlattr *tb[], struct nlattr *data[],
++		      struct netlink_ext_ack *extack);
++int pon_link_lower_check(struct pon_dev *pdev, const struct net_device *dev,
++			 const struct net_device *lower,
++			 struct netlink_ext_ack *extack);
++int pon_link_newlink(struct net_device *dev, struct rtnl_newlink_params *params,
++		     struct netlink_ext_ack *extack, pon_link_check_t check,
++		     pon_link_attach_t attach);
++void pon_link_dellink(struct net_device *dev, struct list_head *head,
++		      pon_link_detach_t detach);
++void pon_link_netdevs_unregister(struct pon_dev *pdev, struct xarray *netdevs,
++				 pon_link_detach_t detach);
++
++int pon_mapper_link_register(void);
++void pon_mapper_link_unregister(void);
++void pon_mapper_netdevs_unregister(struct pon_dev *pdev);
++struct pon_map_table *pon_map_table_get(struct pon_dev *pdev, int ifindex);
++u16 pon_map_table_gem(const struct pon_map_table *table,
++		      const struct sk_buff *skb);
++
++/**
++ * pon_dev_get() - take a reference to a PON device
++ * @pdev:	PON device structure, on which the caller already holds a
++ *		reference or which it found under pon_devs_lock
++ *
++ * The reference is dropped with pon_dev_put().
++ *
++ * Context: Any context.
++ */
++static inline void pon_dev_get(struct pon_dev *pdev)
++{
++	refcount_inc(&pdev->refcnt);
++}
++
++/**
++ * pon_dev_tryget() - take a reference to a PON device that may be going
++ * @pdev:	PON device structure, found under RCU
++ *
++ * Fails once the last reference is gone and the device waits to be freed.
++ *
++ * Context: Any context.
++ * Return: true when the reference was taken, false otherwise.
++ */
++static inline bool pon_dev_tryget(struct pon_dev *pdev)
++{
++	return refcount_inc_not_zero(&pdev->refcnt);
++}
++
++/**
++ * pon_dev_is_registered() - test that a PON device is still registered
++ * @pdev:	PON device structure
++ *
++ * @pdev->ops survives until the end of pon_dev_unregister(), which frees the
++ * instance's objects long before it. @pdev->going_away is set first, so both
++ * are tested: a caller that only asked about @pdev->ops could act on a T-CONT
++ * or a GEM port that has already been freed.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true while the driver is registered and pon_dev_unregister() has
++ * not begun, false otherwise.
++ */
++static inline bool pon_dev_is_registered(struct pon_dev *pdev)
++{
++	lockdep_assert_held(&pdev->lock);
++	return pdev->ops && !pdev->going_away;
++}
++
++#endif /* __PON_PON_H */
+--- /dev/null
++++ b/net/pon/pon_state.c
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/bits.h>
++#include <linux/netdevice.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++#define PON_S(x)	BIT(PON_PLOAM_STATE_##x)
++
++static const u32 pon_state_legal[] = {
++	[PON_PLOAM_STATE_UNKNOWN] = PON_S(O1) | PON_S(O2) | PON_S(O3) |
++				    PON_S(O4) | PON_S(O5) | PON_S(O6) |
++				    PON_S(O7),
++	[PON_PLOAM_STATE_O1]	  = PON_S(O2) | PON_S(O7),
++	[PON_PLOAM_STATE_O2]	  = PON_S(O1) | PON_S(O3) | PON_S(O4) |
++				    PON_S(O7),
++	[PON_PLOAM_STATE_O3]	  = PON_S(O1) | PON_S(O4) | PON_S(O7),
++	[PON_PLOAM_STATE_O4]	  = PON_S(O1) | PON_S(O2) | PON_S(O5) |
++				    PON_S(O7),
++	[PON_PLOAM_STATE_O5]	  = PON_S(O1) | PON_S(O6) | PON_S(O7),
++	[PON_PLOAM_STATE_O6]	  = PON_S(O1) | PON_S(O5),
++	[PON_PLOAM_STATE_O7]	  = PON_S(O1),
++};
++
++static const char *const pon_state_names[] = {
++	[PON_PLOAM_STATE_UNKNOWN] = "unknown",
++	[PON_PLOAM_STATE_O1]	  = "O1",
++	[PON_PLOAM_STATE_O2]	  = "O2",
++	[PON_PLOAM_STATE_O3]	  = "O3",
++	[PON_PLOAM_STATE_O4]	  = "O4",
++	[PON_PLOAM_STATE_O5]	  = "O5",
++	[PON_PLOAM_STATE_O6]	  = "O6",
++	[PON_PLOAM_STATE_O7]	  = "O7",
++};
++
++/**
++ * pon_state_edge_legal() - test an activation edge against the state machine
++ * @from:	the state being left, enum pon_ploam_state
++ * @to:		the state being entered, enum pon_ploam_state
++ *
++ * The edges follow the ONU activation cycle state transition table, ITU-T
++ * G.9807.1 clause C.12.1.4.3, Table C.12.4, over the states of Table C.12.1.
++ *
++ * Return: true when pon_state_legal permits the edge, false otherwise or
++ * when @from is out of range.
++ */
++static bool pon_state_edge_legal(enum pon_ploam_state from,
++				 enum pon_ploam_state to)
++{
++	if (from >= ARRAY_SIZE(pon_state_legal))
++		return false;
++
++	return !!(pon_state_legal[from] & BIT(to));
++}
++
++/**
++ * pon_dev_state_name() - the name of an activation state in the device's mode
++ * @pdev:	PON device structure
++ * @state:	the state, enum pon_ploam_state, in range
++ *
++ * ITU-T G.9807.1 Table C.12.1 has one Serial Number state, O2-3, which a
++ * driver reports as O2. Only a GPON device has an O2 of its own.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: "O2-3" for O2 in a mode other than GPON, otherwise the name in
++ * pon_state_names.
++ */
++static const char *pon_dev_state_name(const struct pon_dev *pdev,
++				      enum pon_ploam_state state)
++{
++	if (state == PON_PLOAM_STATE_O2 && pdev->mode != PON_MODE_GPON)
++		return "O2-3";
++
++	return pon_state_names[state];
++}
++
++/**
++ * pon_netdev_carrier_set() - set the carrier of one network device
++ * @dev:	the network device
++ * @up:		true for carrier on, false for carrier off
++ */
++static void pon_netdev_carrier_set(struct net_device *dev, bool up)
++{
++	if (up)
++		netif_carrier_on(dev);
++	else
++		netif_carrier_off(dev);
++}
++
++/**
++ * pon_dev_gem_bound() - test whether a GEM port can carry traffic
++ * @pdev:	PON device structure
++ *
++ * Without the driver's tcont_channel callback, any GEM port is enough.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true when a GEM port rides a T-CONT that has a transmit channel,
++ * false otherwise.
++ */
++static bool pon_dev_gem_bound(struct pon_dev *pdev)
++{
++	struct pon_gem *gem;
++
++	if (list_empty(&pdev->gems))
++		return false;
++
++	if (!pdev->ops->tcont_channel)
++		return true;
++
++	list_for_each_entry(gem, &pdev->gems, list)
++		if (pon_gem_channel(pdev, gem) >= 0)
++			return true;
++
++	return false;
++}
++
++/**
++ * pon_dev_carrier_update() - set the carrier of the PON netdevs from the state
++ * @pdev:	PON device structure
++ *
++ * The carrier is up in O5 or O6 while a conduit that is up is paired with
++ * the instance and at least one GEM port rides a T-CONT that has a transmit
++ * channel, as the driver's tcont_channel callback answers. That includes
++ * the default alloc-id, which carries data too and which the driver binds
++ * without an alloc-id event. Without the callback a GEM port is enough.
++ * A MAC with a DMA of its own (own_dma in its capabilities) has no conduit
++ * and needs none. The GEM and the gem-mapper network devices follow the
++ * data interface.
++ *
++ * Called on every change that can alter the answer: an activation edge, an
++ * alloc-id event, a T-CONT or a GEM port that is set or deleted, a
++ * gem-mapper network device that is attached and a conduit that pairs,
++ * goes up, goes down or leaves.
++ */
++void pon_dev_carrier_update(struct pon_dev *pdev)
++{
++	struct net_device *mapper;
++	struct pon_gem *gem;
++	unsigned long index;
++	bool up;
++
++	lockdep_assert_held(&pdev->lock);
++
++	up = (pdev->ploam == PON_PLOAM_STATE_O5 ||
++	      pdev->ploam == PON_PLOAM_STATE_O6) && pon_dev_gem_bound(pdev) &&
++	     (pdev->caps->own_dma || pon_conduit_running(pdev));
++
++	pon_netdev_carrier_set(pdev->main_netdev, up);
++	list_for_each_entry(gem, &pdev->gems, list)
++		if (gem->gem_netdev)
++			pon_netdev_carrier_set(gem->gem_netdev, up);
++	xa_for_each(&pdev->mapper_netdevs, index, mapper)
++		pon_netdev_carrier_set(mapper, up);
++}
++
++/**
++ * pon_dev_state_report() - report the activation state the MAC reached
++ * @pdev:	PON device structure
++ * @state:	the new state, enum pon_ploam_state
++ *
++ * The driver computes the state. The core owns, validates and publishes it.
++ * Call with @pdev->lock held, from the instance's work or from a pon_dev_ops
++ * handler.
++ *
++ * A repeat of the state already published is a no-op: this is a level, not an
++ * edge. An edge the standard does not permit is published anyway, because the
++ * hardware is the truth and a core that refused it would publish a state the
++ * ONU is not in. It is warned about instead. Every edge that is published
++ * gets one line in the kernel log at info level.
++ *
++ * Return: 0, -ENODEV once pon_dev_unregister() has begun, or -EINVAL for a
++ * value out of range or an illegal edge. An illegal edge is published anyway
++ * and the return value is for the driver author and for a selftest. A value
++ * out of range is not a state and is refused before anything is published.
++ */
++int pon_dev_state_report(struct pon_dev *pdev, enum pon_ploam_state state)
++{
++	enum pon_ploam_state old;
++	int err = 0;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (pdev->going_away)
++		return -ENODEV;
++
++	if (state >= ARRAY_SIZE(pon_state_names)) {
++		netdev_warn(pdev->main_netdev,
++			    "activation state %u is not a state\n", state);
++		return -EINVAL;
++	}
++
++	old = pdev->ploam;
++	if (state == old)
++		return 0;
++
++	if (!pon_state_edge_legal(old, state)) {
++		if (net_ratelimit())
++			netdev_warn(pdev->main_netdev,
++				    "activation went %s to %s, which the standard does not permit\n",
++				    pon_dev_state_name(pdev, old),
++				    pon_dev_state_name(pdev, state));
++		err = -EINVAL;
++	}
++
++	WRITE_ONCE(pdev->ploam, state);
++	netdev_info(pdev->main_netdev, "PLOAM state %s -> %s\n",
++		    pon_dev_state_name(pdev, old),
++		    pon_dev_state_name(pdev, state));
++
++	pon_dev_carrier_update(pdev);
++	pon_nl_notify_ploam(pdev);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(pon_dev_state_report);
++
++/**
++ * pon_dev_event() - report a discrete event
++ * @pdev:	PON device structure
++ * @ev:		what happened and the alloc-id it names
++ *
++ * Runs in the instance's context, with its lock held.
++ *
++ * A PON_EVENT_TYPE_TCONT_ALLOC event means the driver bound the alloc-id to
++ * a channel, so the GEM ports that ride it carry traffic from then on: the
++ * carrier may rise. A PON_EVENT_TYPE_TCONT_DEALLOC event means the driver
++ * released the channel: the carrier may fall. An event that arrives once
++ * pon_dev_unregister() has begun is dropped.
++ */
++void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	if (pdev->going_away)
++		return;
++
++	if (ev->type == PON_EVENT_TYPE_TCONT_ALLOC ||
++	    ev->type == PON_EVENT_TYPE_TCONT_DEALLOC)
++		pon_dev_carrier_update(pdev);
++}
++EXPORT_SYMBOL_GPL(pon_dev_event);
+--- /dev/null
++++ b/net/pon/pon_work.c
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++/**
++ * DOC: The lent context
++ *
++ * A PON MAC runs the ITU-T activation state machine itself, but it must not
++ * run it in hard interrupt context and it must not run it against a half
++ * finished netlink transaction. The core therefore lends the driver its own
++ * serialized context: one work item per instance and one lock that
++ * the netlink handlers take in their pre_doit.
++ *
++ * A driver queues a pon_work from any context, hard interrupt included. The
++ * handler runs with pdev->lock held, so it may sleep.
++ *
++ * One worker drains the list one item at a time and re-queues itself while
++ * the list is not empty, so the ordering a driver sees is the order it
++ * queued in.
++ */
++
++/**
++ * pon_work_worker() - run the next queued item in the instance's context
++ * @work:	the instance's @work
++ *
++ * Takes one item off the list, queues itself again while the list is not
++ * empty and runs the item with @pdev->lock held. Does nothing once
++ * pon_dev_unregister() has begun.
++ *
++ * Context: Process context, on system_highpri_wq. Takes @pdev->lock.
++ */
++void pon_work_worker(struct work_struct *work)
++{
++	struct pon_dev *pdev = container_of(work, struct pon_dev, work);
++	struct pon_work *item;
++
++	mutex_lock(&pdev->lock);
++
++	if (pdev->going_away) {
++		mutex_unlock(&pdev->lock);
++		return;
++	}
++
++	spin_lock_irq(&pdev->work_lock);
++	item = list_first_entry_or_null(&pdev->work_list, struct pon_work,
++					entry);
++	if (item) {
++		list_del_init(&item->entry);
++		if (!list_empty(&pdev->work_list))
++			queue_work(system_highpri_wq, work);
++	}
++	spin_unlock_irq(&pdev->work_lock);
++
++	if (item)
++		item->func(pdev, item);
++
++	mutex_unlock(&pdev->lock);
++}
++
++/**
++ * pon_work_queue() - run a work item in the instance's context
++ * @pdev: PON device structure
++ * @work: the item, initialized with pon_work_init()
++ *
++ * Safe from any context, hard interrupt included. Queueing an item that is
++ * already queued and has not yet run does nothing, so a burst of reports
++ * costs one run. An item queued after pon_dev_unregister() is dropped.
++ */
++void pon_work_queue(struct pon_dev *pdev, struct pon_work *work)
++{
++	unsigned long flags;
++
++	if (READ_ONCE(pdev->going_away))
++		return;
++
++	spin_lock_irqsave(&pdev->work_lock, flags);
++	if (list_empty(&work->entry))
++		list_add_tail(&work->entry, &pdev->work_list);
++	spin_unlock_irqrestore(&pdev->work_lock, flags);
++
++	queue_work(system_highpri_wq, &pdev->work);
++}
++EXPORT_SYMBOL_GPL(pon_work_queue);
++
++/**
++ * pon_work_drain() - drop every queued item
++ * @pdev: PON device structure
++ *
++ * For the unregister path, after @going_away is set. Items still on the list
++ * are dropped rather than run, because the driver that owns them is leaving.
++ */
++void pon_work_drain(struct pon_dev *pdev)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&pdev->work_lock, flags);
++	while (!list_empty(&pdev->work_list)) {
++		struct pon_work *item;
++
++		item = list_first_entry(&pdev->work_list, struct pon_work,
++					entry);
++		list_del_init(&item->entry);
++	}
++	spin_unlock_irqrestore(&pdev->work_lock, flags);
++}

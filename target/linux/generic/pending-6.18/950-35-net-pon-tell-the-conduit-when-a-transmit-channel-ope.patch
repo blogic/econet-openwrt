@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Wed, 9 Dec 2026 17:06:53 +0100
+Subject: [PATCH] net: pon: tell the conduit when a transmit channel opens and
+ closes
+
+The MAC driver binds an alloc-id to a transmit channel of the conduit
+and names that channel in every frame it sends. The conduit's driver
+learns of a channel only through such a frame. It never learns that
+the OLT took the alloc-id away.
+
+A conduit that gates each channel needs both events. It has to open
+the channel before the first frame. When the alloc-id is released it
+has to drop what the channel still holds, because the next alloc-id
+that takes the channel would otherwise send those frames as its own.
+
+Add the optional channel_set callback to struct pon_conduit_ops and
+pon_conduit_channel_set() for the MAC driver. The core does not call it.
+A PON MAC driver calls it from the instance's context after it bound an
+alloc-id to a channel (the default alloc-id too) and after it released
+one, also when it stops the link. The callback may sleep, because a
+driver has to wait until the hardware drained the channel.
+
+The call is not repeated for a conduit that pairs or goes up later,
+so the driver of such a conduit also opens a channel with the first
+frame it is given for it. Only the close cannot be learned another
+way.
+
+An alternative was to have the core call the conduit on the tcont-alloc
+and tcont-dealloc events. The default alloc-id has no tcont-dealloc
+event. After the release the tcont_channel callback no longer answers
+the channel that has to be closed. So the call takes the channel from
+the driver that knows it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  8 +++++++
+ include/net/pon/functions.h      |  2 ++
+ include/net/pon/types.h          | 15 ++++++++++++
+ net/pon/pon_conduit.c            | 39 ++++++++++++++++++++++++++++++++
+ 4 files changed, 64 insertions(+)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -333,6 +333,14 @@ its MTU. The MAC driver calls ``pon_conduit_mtu_set()`` from the
+ ``ndo_change_mtu`` of the data interface. A change that the conduit's driver
+ refuses is refused.
+ 
++Some conduits gate each transmit channel. The MAC driver tells such a conduit
++with ``pon_conduit_channel_set()`` when it bound an alloc-id to a channel and
++when it released one. On a release the ``channel_set`` callback of the
++conduit's driver drops what the channel still holds, so that no frame of the
++old alloc-id leaves with the next alloc-id that takes the channel. The call
++is not repeated for a conduit that pairs or goes up later, so such a driver
++also opens a channel with the first frame it is given for it.
++
+ The driver of the forwarding engine asks ``pon_netdev_offload_blocked()`` for
+ the device a flow arrives on and ``pon_netdev_info_get()`` for the one it
+ leaves by. Both answers can be out of date as soon as the functions return,
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -81,6 +81,8 @@ int pon_conduit_xmit(struct pon_dev *pdev, struct sk_buff *skb,
+ int pon_conduit_addr_set(struct pon_dev *pdev, const u8 *addr);
+ int pon_conduit_mtu_set(struct pon_dev *pdev, const struct net_device *dev,
+ 			unsigned int mtu);
++int pon_conduit_channel_set(struct pon_dev *pdev, unsigned int channel,
++			    bool on);
+ int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
+ 		     void *type_data);
+ int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -517,6 +517,21 @@ struct pon_conduit_ops {
+ 	 *		of pon_netdev_info_get(), which takes the instance lock.
+ 	 */
+ 	void (*flow_flush)(struct net_device *conduit, u16 gem);
++
++	/**
++	 * @channel_set: open or close one transmit channel, optional. The MAC
++	 *		 driver bound an alloc-id to @channel (@on) or released
++	 *		 it. On a release the driver drops what the channel
++	 *		 still holds before it returns, so that no frame of the
++	 *		 old alloc-id leaves with the next one that takes the
++	 *		 channel. The call is not repeated for a conduit that
++	 *		 pairs or goes up later. Such a driver opens a channel
++	 *		 with the first frame it is given for it. Called in
++	 *		 process context with the instance lock held, may
++	 *		 sleep. Returns 0, or a negative errno.
++	 */
++	int (*channel_set)(struct net_device *conduit, unsigned int channel,
++			   bool on);
+ };
+ 
+ /**
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -526,6 +526,45 @@ int pon_conduit_setup_tc(struct pon_dev *pdev, unsigned int channel,
+ 	return err;
+ }
+ 
++/**
++ * pon_conduit_channel_set() - open or close a transmit channel of the conduit
++ * @pdev:	PON device structure
++ * @channel:	the conduit transmit channel
++ * @on:		true once an alloc-id is bound to @channel, false once it is
++ *		released
++ *
++ * For a MAC driver whose conduit gates each transmit channel. It calls this
++ * after it bound an alloc-id to a channel (the default alloc-id too) and after
++ * it released one, also when it stops the link. The channel is the one
++ * its tcont_channel callback answers. The channel_set callback of the
++ * conduit's driver opens the channel or drops what it holds and closes it.
++ *
++ * Context: Process context, with @pdev->lock held. May sleep.
++ * Return: 0, also without a conduit or without the callback, or what the
++ * conduit's driver answered.
++ */
++int pon_conduit_channel_set(struct pon_dev *pdev, unsigned int channel,
++			    bool on)
++{
++	const struct pon_conduit_ops *ops;
++	struct net_device *conduit;
++	netdevice_tracker tracker;
++	int err = 0;
++
++	lockdep_assert_held(&pdev->lock);
++
++	conduit = pon_conduit_hold(pdev, &ops, &tracker);
++	if (!conduit)
++		return 0;
++
++	if (ops->channel_set)
++		err = ops->channel_set(conduit, channel, on);
++	netdev_put(conduit, &tracker);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(pon_conduit_channel_set);
++
+ /**
+  * pon_flow_block_cb() - hand one flow of a PON interface to the conduit
+  * @type:	what the flow block is setting up

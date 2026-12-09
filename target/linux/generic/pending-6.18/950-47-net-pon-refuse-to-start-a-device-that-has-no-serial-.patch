@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 17:23:08 +0100
+Subject: [PATCH] net: pon: refuse to start a device that has no serial number
+
+An ONU answers a serial number grant with its own serial number (ITU-T
+G.9807.1 clause C.11.3.4.1, G.984.3 clause 9.2.4.1). The OLT addresses
+it by that number. pon.rst says that dev-set refuses to start the link
+until userspace gave the device a serial number, but the core left the
+test to the enable callback of each driver. The two drivers answer with
+different errors.
+
+Make the test in dev-set and answer -ENODATA, before any callback runs.
+A serial number in the same request counts. A stop needs none.
+
+A KUnit case covers a start without a serial number, with one in the
+same request and with one from an earlier request. The cases that start
+the link set a serial number first.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  3 ++-
+ Documentation/networking/pon.rst     |  8 ++++---
+ include/net/pon/types.h              |  1 +
+ net/pon/pon_nl.c                     | 19 +++++++++++----
+ net/pon/tests/fixture.c              | 20 ++++++++++++++++
+ net/pon/tests/nl.c                   | 36 +++++++++++++++++++++++++++-
+ net/pon/tests/pcs.c                  |  4 +++-
+ net/pon/tests/pon_test.h             |  2 ++
+ net/pon/tests/state.c                |  1 -
+ 9 files changed, 82 insertions(+), 12 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -251,7 +251,8 @@ attribute-sets:
+         name: enable
+         doc: |
+           1 starts the ONU upstream link, 0 stops it. In a reply, whether the
+-          link was last started.
++          link was last started. The kernel refuses a start with ENODATA
++          while the device has no serial number.
+         type: u32
+         checks:
+           max: 1
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -625,9 +625,11 @@ G.9807.1 clause 5.10 and G.988 clause 9.2.2 ask for no such refusal, so a
+ device in another mode takes the alloc-id. The T-CONTs then share the transmit
+ channel of the alloc-id.
+ 
+-``dev-set`` refuses to start the link until userspace gave the device a serial
+-number. The driver carries no serial of its own, so an ONU that has not been
+-provisioned stays silent rather than range under a vendor default.
++``dev-set`` answers ``-ENODATA`` to a start until userspace gave the device a
++serial number, in the same request or in an earlier one. The core makes this
++test, so every driver answers alike. The driver carries no serial of its own,
++so an ONU that has not been provisioned stays silent rather than range under a
++vendor default.
+ 
+ ``registration-id`` is the credential the subscriber got from the operator.
+ In XGS-PON it is the Registration_ID of G.9807.1 Table C.11.25, up to 36
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -746,6 +746,7 @@ struct pon_dev {
+ struct pon_dev_ops {
+ 	/**
+ 	 * @enable: start or stop the ONU upstream link
++	 * A start comes only once set_identity delivered a serial number.
+ 	 * A start can come for a link that is started. The driver may keep
+ 	 * the link as it is or start the activation again.
+ 	 * A started link stays in O1 and sends nothing until pcs_link or
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -593,8 +593,12 @@ static bool pon_dev_has_objects(const struct pon_dev *pdev)
+  * G.9807.1 Table C.11.23A uses it to address every ONU. The disabled setting
+  * restores the emergency stop state O7 of G.9807.1 Table C.12.1 and G.984.3
+  * clause 10.2.2 (which persists over a reboot) and is accepted only while the
+- * link is disabled. A PON_CMD_DEV_CHANGE_NTF follows once the identity
+- * changed, even when the enable op then fails.
++ * link is disabled. A start is refused with -ENODATA until the device holds a
++ * serial number, from this request or an earlier one: an ONU answers a serial
++ * number grant with its own serial number (G.9807.1 clause C.11.3.4.1, G.984.3
++ * clause 9.2.4.1) and the driver carries none of its own. A
++ * PON_CMD_DEV_CHANGE_NTF follows once the identity changed, even when the
++ * enable op then fails.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+  * Return: 0, or a negative errno.
+@@ -602,7 +606,7 @@ static bool pon_dev_has_objects(const struct pon_dev *pdev)
+ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ {
+ 	struct pon_dev *pdev = info->user_ptr[0];
+-	bool identity;
++	bool identity, on;
+ 	int err;
+ 
+ 	if (info->attrs[PON_A_DEV_MODE]) {
+@@ -687,6 +691,13 @@ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ 	if (info->attrs[PON_A_DEV_ENABLE] && !pdev->ops->enable)
+ 		return -EOPNOTSUPP;
+ 
++	on = nla_get_u32_default(info->attrs[PON_A_DEV_ENABLE], 0);
++	if (on && !id->serial_set && !pdev->identity.serial_set) {
++		NL_SET_ERR_MSG_ATTR(info->extack, info->attrs[PON_A_DEV_ENABLE],
++				    "the device has no serial number");
++		return -ENODATA;
++	}
++
+ 	if (identity) {
+ 		err = pdev->ops->set_identity(pdev, id, info->extack);
+ 		if (err)
+@@ -695,8 +706,6 @@ static int pon_nl_dev_set(struct genl_info *info, struct pon_identity *id)
+ 	}
+ 
+ 	if (info->attrs[PON_A_DEV_ENABLE]) {
+-		bool on = nla_get_u32(info->attrs[PON_A_DEV_ENABLE]);
+-
+ 		err = pon_dev_enable(pdev, on, info->extack);
+ 		if (err) {
+ 			if (identity)
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -1133,6 +1133,26 @@ void pon_test_going_away_set(struct pon_test_ctx *ctx, bool away)
+ 	mutex_unlock(&ctx->pdev->lock);
+ }
+ 
++/**
++ * pon_test_serial_set() - give the test device a serial number
++ * @ctx:	the test context
++ *
++ * Fills the serial number with T_SERIAL_BYTE and marks it as set, so that
++ * the device can start.
++ *
++ * Context: Takes @ctx->pdev->lock.
++ */
++void pon_test_serial_set(struct pon_test_ctx *ctx)
++{
++	struct pon_dev *pdev = ctx->pdev;
++
++	mutex_lock(&pdev->lock);
++	pdev->identity.serial_set = true;
++	memset(pdev->identity.serial, T_SERIAL_BYTE,
++	       sizeof(pdev->identity.serial));
++	mutex_unlock(&pdev->lock);
++}
++
+ /**
+  * pon_test_link_hook_event() - netdevice notifier of a link hook
+  * @nb:		the notifier block of the hook
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -733,6 +733,7 @@ static void pon_nl_dev_set_disabled_busy_test(struct kunit *test)
+ 	struct pon_test_ctx *ctx = test->priv;
+ 	struct sk_buff *skb;
+ 
++	pon_test_serial_set(ctx);
+ 	KUNIT_ASSERT_EQ(test, t_dev_set_enable(ctx, 1), 0);
+ 
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+@@ -948,6 +949,7 @@ static void pon_nl_dev_set_enable_test(struct kunit *test)
+ 	struct pon_test_ctx *ctx = test->priv;
+ 	struct nlattr *tb[PON_A_DEV_MAX + 1];
+ 
++	pon_test_serial_set(ctx);
+ 	KUNIT_ASSERT_EQ(test, t_dev_set_enable(ctx, 1), 0);
+ 	KUNIT_EXPECT_TRUE(test, ctx->enable_on);
+ 	KUNIT_EXPECT_EQ(test, ctx->identities, 0);
+@@ -962,6 +964,34 @@ static void pon_nl_dev_set_enable_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_DEV_ENABLE]), 0);
+ }
+ 
++static void pon_nl_dev_set_enable_no_serial_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct sk_buff *skb;
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_enable(ctx, 1), -ENODATA);
++	skb = t_msg(ctx, PON_CMD_DEV_SET);
++	t_put_str(ctx, skb, PON_A_DEV_REGISTRATION_ID, T_REG_ID);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
++	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -ENODATA);
++	KUNIT_EXPECT_EQ(test, ctx->enables, 0);
++	KUNIT_EXPECT_EQ(test, ctx->identities, 0);
++	KUNIT_EXPECT_FALSE(test, ctx->pdev->enabled);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_enable(ctx, 0), 0);
++	KUNIT_EXPECT_EQ(test, ctx->enables, 1);
++
++	skb = t_msg(ctx, PON_CMD_DEV_SET);
++	t_put_str(ctx, skb, PON_A_DEV_SERIAL, T_SERIAL);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
++	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), 0);
++	KUNIT_EXPECT_TRUE(test, ctx->pdev->enabled);
++
++	KUNIT_EXPECT_EQ(test, t_dev_set_enable(ctx, 0), 0);
++	KUNIT_EXPECT_EQ(test, t_dev_set_enable(ctx, 1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->enables, 4);
++}
++
+ static void pon_nl_dev_get_disabled_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3264,6 +3294,7 @@ static void pon_nl_dev_set_disabled_enable_test(struct kunit *test)
+ 	struct pon_test_ctx *ctx = test->priv;
+ 	struct sk_buff *skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 
++	pon_test_serial_set(ctx);
+ 	KUNIT_ASSERT_EQ(test, nla_put_flag(skb, PON_A_DEV_DISABLED), 0);
+ 	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
+@@ -3608,7 +3639,9 @@ static void pon_nl_dev_set_serial_unset_busy_test(struct kunit *test)
+ 	struct pon_test_ctx *ctx = test->priv;
+ 	struct nlattr *tb[PON_A_DEV_MAX + 1];
+ 
+-	KUNIT_ASSERT_EQ(test, t_dev_set_enable(ctx, 1), 0);
++	mutex_lock(&ctx->pdev->lock);
++	ctx->pdev->enabled = true;
++	mutex_unlock(&ctx->pdev->lock);
+ 
+ 	KUNIT_EXPECT_EQ(test, t_dev_set_serial(ctx), -EBUSY);
+ 	KUNIT_EXPECT_EQ(test, ctx->identities, 0);
+@@ -4345,6 +4378,7 @@ static struct kunit_case pon_nl_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_dev_set_disabled_not_stored_test),
+ 	KUNIT_CASE(pon_nl_dev_set_enable_fail_test),
+ 	KUNIT_CASE(pon_nl_dev_set_enable_test),
++	KUNIT_CASE(pon_nl_dev_set_enable_no_serial_test),
+ 	KUNIT_CASE(pon_nl_dev_get_disabled_test),
+ 	KUNIT_CASE(pon_nl_dev_get_response_time_test),
+ 	KUNIT_CASE(pon_nl_dev_get_serial_test),
+--- a/net/pon/tests/pcs.c
++++ b/net/pon/tests/pcs.c
+@@ -144,7 +144,8 @@ KUNIT_DEFINE_ACTION_WRAPPER(t_phy_put, put_device, struct device *);
+  *
+  * Registers a provider device and a MAC device, creates the generic PHY
+  * the PCS belongs to, sets up a test with every op and a netlink socket
+- * and keeps the PCS in the test context.
++ * and keeps the PCS in the test context. The device gets a serial number,
++ * so that it can start.
+  *
+  * Return: 0, or a negative errno when a step fails.
+  */
+@@ -189,6 +190,7 @@ static int t_pcs_init(struct kunit *test)
+ 
+ 	ctx = test->priv;
+ 	ctx->pcs = &tpcs->pcs;
++	pon_test_serial_set(ctx);
+ 
+ 	return pon_test_nl_open(test);
+ }
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -25,6 +25,7 @@ struct software_node;
+ #define T_OTHER_CHANNEL		T_CHANNEL(T_OTHER_ALLOC_ID)
+ #define T_ETS_LOG		8
+ #define T_GEM_ID		2306
++#define T_SERIAL_BYTE		0xab
+ #define T_GEM_COUNT		3
+ #define T_OTHER_TCONT_INDEX	2
+ #define T_OMCI_BASELINE_LEN	44
+@@ -187,6 +188,7 @@ struct pon_dev *pon_test_pdev_new(struct kunit *test, struct device *parent,
+ 				  struct net_device **netdevp);
+ void pon_test_pdev_del(struct pon_dev *pdev, struct net_device *netdev);
+ void pon_test_going_away_set(struct pon_test_ctx *ctx, bool away);
++void pon_test_serial_set(struct pon_test_ctx *ctx);
+ struct pon_test_link_hook *pon_test_link_hook_add(struct kunit *test, int err,
+ 						  bool away);
+ 
+--- a/net/pon/tests/state.c
++++ b/net/pon/tests/state.c
+@@ -24,7 +24,6 @@
+ #define T_IRQ_ITERATIONS	1000
+ #define T_FEC_BASE		1000
+ #define T_FEC_DELTA		7
+-#define T_SERIAL_BYTE		0xab
+ #define T_SHORT_DELAY		1
+ #define T_TIMER_WAIT_US		USEC_PER_SEC
+ #define T_S(x)			BIT(PON_PLOAM_STATE_##x)

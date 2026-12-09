@@ -1,0 +1,488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Thu, 1 Oct 2026 10:38:34 +0200
+Subject: [PATCH] net: pon: add the GEM port counters
+
+ITU-T G.988 clause 9.2.13 has the OLT read the frames and the payload
+bytes of each GEM port, in both directions, through the GEM port
+network CTP performance monitoring history data managed entity. The
+MAC counts them per GEM port, so an OMCI daemon has to read them from
+the kernel to answer that entity.
+
+Add the gem-stats attribute set and gem-stats-get. The reply carries
+the device id, the GEM port id and the frames and bytes received and
+sent. A dump lists every GEM port, or those of one device when it
+names a device id. It resumes by count like the other object dumps.
+A GEM port that has a network device of its own reports Ethernet
+frames and bytes through rtnetlink. These counters are the GEM layer
+view, which the OMCI asks for by GEM port id.
+
+Add the gem_stats callback to struct pon_dev_ops. The core zeroes
+struct pon_gem_stats before the call and the driver fills what it
+counts, with the instance lock held. The callback is mandatory,
+because the counters are registers of the MAC that the core cannot
+read for itself. A PON MAC driver that keeps none still has to answer.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  60 ++++++++++++++-
+ Documentation/networking/pon.rst     |   5 +-
+ include/net/pon/types.h              |  28 ++++++-
+ include/uapi/linux/pon.h             |  13 ++++
+ net/pon/pon-nl-gen.c                 |  32 ++++++++
+ net/pon/pon-nl-gen.h                 |   3 +
+ net/pon/pon_main.c                   |   1 +
+ net/pon/pon_nl.c                     | 108 +++++++++++++++++++++++++++
+ net/pon/tests/fixture.c              |  23 ++++++
+ net/pon/tests/pon_test.h             |   2 +
+ 10 files changed, 270 insertions(+), 5 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -292,6 +292,38 @@ attribute-sets:
+         checks:
+           min: 1
+           max: s32-max
++  -
++    name: gem-stats
++    attributes:
++      -
++        name: dev-id
++        doc: PON device ID.
++        type: u32
++        checks:
++          min: 1
++      -
++        name: gem-id
++        doc: GEM port the counters belong to, 1021 to 65534 as for gem ID.
++        type: u32
++        checks:
++          min: 1021
++          max: 65534
++      -
++        name: rx-frames
++        doc: GEM frames received.
++        type: uint
++      -
++        name: rx-bytes
++        doc: GEM payload bytes received.
++        type: uint
++      -
++        name: tx-frames
++        doc: GEM frames sent.
++        type: uint
++      -
++        name: tx-bytes
++        doc: GEM payload bytes sent.
++        type: uint
+   -
+     name: omci
+     attributes:
+@@ -631,7 +663,6 @@ operations:
+       notify: gem-map-get
+       mcgrp: mgmt
+ 
+-
+     -
+       name: omci-register
+       doc: |
+@@ -688,6 +719,33 @@ operations:
+           - image
+           - calls
+ 
++    -
++      name: gem-stats-get
++      doc: |
++        Get the counters of one GEM port, or dump all of them. A dump with a
++        device ID lists the GEM ports of that device only.
++      attribute-set: gem-stats
++      do:
++        request:
++          attributes:
++            - dev-id
++            - gem-id
++        reply: &gem-stats-all
++          attributes:
++            - dev-id
++            - gem-id
++            - rx-frames
++            - rx-bytes
++            - tx-frames
++            - tx-bytes
++        pre: pon-device-get-locked
++        post: pon-device-unlock
++      dump:
++        request:
++          attributes:
++            - dev-id
++        reply: *gem-stats-all
++
+ mcast-groups:
+   list:
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -368,6 +368,7 @@ it. Every object can be listed, watched and read back:
+ ``tcont-get``      T-CONTs, with a dump
+ ``gem-get``        GEM ports, with a dump
+ ``gem-map-get``    802.1p mapper rules, a dump
++``gem-stats-get``  per GEM port counters, with a dump
+ =================  ==============================================
+ 
+ Notifications share the reply format of the matching get, so a listener parses
+@@ -379,8 +380,8 @@ multicast groups. ``mgmt`` carries the object notifications, those of the
+ devices, the T-CONTs, the GEM ports and the mapper rules. ``state`` carries
+ ``ploam-ntf`` and ``event-ntf``.
+ 
+-The dumps of the T-CONTs, the GEM ports and the mapper rules take an
+-optional device ID and then list the objects of that device only. A
++The dumps of the T-CONTs, the GEM ports, the mapper rules and the counters
++take an optional device ID and then list the objects of that device only. A
+ device ID that names no device ends the dump with ``-ENODEV``. A dump that
+ does not fit one message resumes by count, so the kernel sets
+ ``NLM_F_DUMP_INTR`` when an object joined or left a list in between and the
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -136,6 +136,23 @@ struct pon_map_table {
+ 	u16 gem[PON_MAP_PBITS];
+ };
+ 
++/**
++ * struct pon_gem_stats - counters for one GEM port
++ * @rx_frames: GEM frames received
++ * @rx_bytes: GEM payload bytes received
++ * @tx_frames: GEM frames sent
++ * @tx_bytes: GEM payload bytes sent
++ *
++ * The core zeroes the struct before the call and the driver fills what it
++ * counts.
++ */
++struct pon_gem_stats {
++	u64 rx_frames;
++	u64 rx_bytes;
++	u64 tx_frames;
++	u64 tx_bytes;
++};
++
+ /**
+  * struct pon_event - a discrete event a driver reports
+  * @type: what happened, enum pon_event_type
+@@ -360,8 +377,8 @@ struct pon_dev {
+ /**
+  * struct pon_dev_ops - netdev driver facing PON callbacks
+  *
+- * tcont_set, tcont_clear, gem_add, gem_del and omci_xmit are mandatory. The
+- * others may be NULL and the core then answers -EOPNOTSUPP.
++ * tcont_set, tcont_clear, gem_add, gem_del, gem_stats and omci_xmit are
++ * mandatory. The others may be NULL and the core then answers -EOPNOTSUPP.
+  *
+  * Every callback runs in process context and may sleep, except where its own
+  * description says otherwise. The ones that configure or read the device run
+@@ -440,6 +457,13 @@ struct pon_dev_ops {
+ 	int (*gem_del)(struct pon_dev *pdev, u16 gem_id,
+ 		       struct netlink_ext_ack *extack);
+ 
++	/**
++	 * @gem_stats: read the counters of one GEM port
++	 * Instance lock held.
++	 */
++	int (*gem_stats)(struct pon_dev *pdev, u16 gem_id,
++			 struct pon_gem_stats *stats);
++
+ 	/**
+ 	 * @gem_xmit: send one frame on a GEM port, optional. Consumes the skb
+ 	 *	      whatever it returns. Without it a GEM network device and a
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -152,6 +152,18 @@ enum {
+ 	PON_A_GEM_MAP_MAX = (__PON_A_GEM_MAP_MAX - 1)
+ };
+ 
++enum {
++	PON_A_GEM_STATS_DEV_ID = 1,
++	PON_A_GEM_STATS_GEM_ID,
++	PON_A_GEM_STATS_RX_FRAMES,
++	PON_A_GEM_STATS_RX_BYTES,
++	PON_A_GEM_STATS_TX_FRAMES,
++	PON_A_GEM_STATS_TX_BYTES,
++
++	__PON_A_GEM_STATS_MAX,
++	PON_A_GEM_STATS_MAX = (__PON_A_GEM_STATS_MAX - 1)
++};
++
+ enum {
+ 	PON_A_OMCI_DEV_ID = 1,
+ 	PON_A_OMCI_PDU,
+@@ -199,6 +211,7 @@ enum {
+ 	PON_CMD_OMCI_TX,
+ 	PON_CMD_OMCI_NTF,
+ 	PON_CMD_EVENT_NTF,
++	PON_CMD_GEM_STATS_GET,
+ 
+ 	__PON_CMD_MAX,
+ 	PON_CMD_MAX = (__PON_CMD_MAX - 1)
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -35,6 +35,11 @@ static const struct netlink_range_validation pon_a_gem_map_ifindex_range = {
+ 	.max	= S32_MAX,
+ };
+ 
++static const struct netlink_range_validation pon_a_gem_stats_gem_id_range = {
++	.min	= 1021ULL,
++	.max	= 65534ULL,
++};
++
+ /* PON_CMD_DEV_GET - do */
+ static const struct nla_policy pon_dev_get_nl_policy[PON_A_DEV_ID + 1] = {
+ 	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+@@ -131,6 +136,17 @@ static const struct nla_policy pon_omci_tx_nl_policy[PON_A_OMCI_PDU + 1] = {
+ 	[PON_A_OMCI_PDU] = NLA_POLICY_MAX_LEN(1976),
+ };
+ 
++/* PON_CMD_GEM_STATS_GET - do */
++static const struct nla_policy pon_gem_stats_get_do_nl_policy[PON_A_GEM_STATS_GEM_ID + 1] = {
++	[PON_A_GEM_STATS_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
++	[PON_A_GEM_STATS_GEM_ID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_stats_gem_id_range),
++};
++
++/* PON_CMD_GEM_STATS_GET - dump */
++static const struct nla_policy pon_gem_stats_get_dump_nl_policy[PON_A_GEM_STATS_DEV_ID + 1] = {
++	[PON_A_GEM_STATS_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
++};
++
+ /* Ops table for pon */
+ static const struct genl_split_ops pon_nl_ops[] = {
+ 	{
+@@ -267,6 +283,22 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.maxattr	= PON_A_OMCI_PDU,
+ 		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
+ 	},
++	{
++		.cmd		= PON_CMD_GEM_STATS_GET,
++		.pre_doit	= pon_device_get_locked,
++		.doit		= pon_nl_gem_stats_get_doit,
++		.post_doit	= pon_device_unlock,
++		.policy		= pon_gem_stats_get_do_nl_policy,
++		.maxattr	= PON_A_GEM_STATS_GEM_ID,
++		.flags		= GENL_CMD_CAP_DO,
++	},
++	{
++		.cmd		= PON_CMD_GEM_STATS_GET,
++		.dumpit		= pon_nl_gem_stats_get_dumpit,
++		.policy		= pon_gem_stats_get_dump_nl_policy,
++		.maxattr	= PON_A_GEM_STATS_DEV_ID,
++		.flags		= GENL_CMD_CAP_DUMP,
++	},
+ };
+ 
+ static const struct genl_multicast_group pon_nl_mcgrps[] = {
+--- a/net/pon/pon-nl-gen.h
++++ b/net/pon/pon-nl-gen.h
+@@ -34,6 +34,9 @@ int pon_nl_gem_map_new_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_gem_map_del_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_omci_register_doit(struct sk_buff *skb, struct genl_info *info);
+ int pon_nl_omci_tx_doit(struct sk_buff *skb, struct genl_info *info);
++int pon_nl_gem_stats_get_doit(struct sk_buff *skb, struct genl_info *info);
++int pon_nl_gem_stats_get_dumpit(struct sk_buff *skb,
++				struct netlink_callback *cb);
+ 
+ enum {
+ 	PON_NLGRP_MGMT,
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -219,6 +219,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 		    !ops->tcont_clear ||
+ 		    !ops->gem_add ||
+ 		    !ops->gem_del ||
++		    !ops->gem_stats ||
+ 		    !ops->omci_xmit))
+ 		return ERR_PTR(-EINVAL);
+ 
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -215,6 +215,7 @@ int pon_device_get_locked(const struct genl_split_ops *ops,
+ 	BUILD_BUG_ON((int)PON_A_DEV_ID != (int)PON_A_TCONT_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_GEM_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_GEM_MAP_DEV_ID ||
++		     (int)PON_A_DEV_ID != (int)PON_A_GEM_STATS_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_OMCI_DEV_ID);
+ 
+ 	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_ID))
+@@ -1596,6 +1597,113 @@ int pon_nl_gem_map_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 	return 0;
+ }
+ 
++/* Counters */
++
++/**
++ * pon_nl_gem_stats_fill() - put the counters of one GEM port into an skb
++ * @pdev: the PON device
++ * @gem: the GEM port
++ * @rsp: the skb to fill
++ * @info: the request, or the dump info
++ *
++ * The frame and byte counters are those of the GEM port network CTP
++ * performance monitoring history data of ITU-T G.988 clause 9.2.13.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, the error of the gem_stats op, or -EMSGSIZE when the message
++ * does not fit.
++ */
++static int
++pon_nl_gem_stats_fill(struct pon_dev *pdev, struct pon_gem *gem,
++		      struct sk_buff *rsp, const struct genl_info *info)
++{
++	struct pon_gem_stats stats = {};
++	void *hdr;
++	int err;
++
++	err = pdev->ops->gem_stats(pdev, gem->cfg.id, &stats);
++	if (err)
++		return err;
++
++	hdr = genlmsg_iput(rsp, info);
++	if (!hdr)
++		return -EMSGSIZE;
++
++	if (nla_put_u32(rsp, PON_A_GEM_STATS_DEV_ID, pdev->id) ||
++	    nla_put_u32(rsp, PON_A_GEM_STATS_GEM_ID, gem->cfg.id) ||
++	    nla_put_uint(rsp, PON_A_GEM_STATS_RX_FRAMES, stats.rx_frames) ||
++	    nla_put_uint(rsp, PON_A_GEM_STATS_RX_BYTES, stats.rx_bytes) ||
++	    nla_put_uint(rsp, PON_A_GEM_STATS_TX_FRAMES, stats.tx_frames) ||
++	    nla_put_uint(rsp, PON_A_GEM_STATS_TX_BYTES, stats.tx_bytes))
++		goto err_cancel_msg;
++
++	genlmsg_end(rsp, hdr);
++	return 0;
++
++err_cancel_msg:
++	genlmsg_cancel(rsp, hdr);
++	return -EMSGSIZE;
++}
++
++/**
++ * pon_nl_gem_stats_fill_pos() - pon_nl_obj_fill_t for the GEM port counters
++ * @pdev: the PON device
++ * @pos: the list entry of the GEM port
++ * @rsp: the skb to fill
++ * @info: the dump info
++ *
++ * Return: the result of pon_nl_gem_stats_fill().
++ */
++static int pon_nl_gem_stats_fill_pos(struct pon_dev *pdev,
++				     struct list_head *pos,
++				     struct sk_buff *rsp,
++				     const struct genl_info *info)
++{
++	return pon_nl_gem_stats_fill(pdev,
++				     list_entry(pos, struct pon_gem, list),
++				     rsp, info);
++}
++
++/**
++ * pon_nl_gem_stats_get_doit() - handle PON_CMD_GEM_STATS_GET for one GEM port
++ * @skb: the request
++ * @info: the request info, user_ptr[0] holds the device
++ *
++ * Context: Called with the device lock held by pon_device_get_locked().
++ * Return: 0, -ENOENT when the GEM port does not exist, or a negative errno.
++ */
++int pon_nl_gem_stats_get_doit(struct sk_buff *skb, struct genl_info *info)
++{
++	struct nlattr *gem_id = info->attrs[PON_A_GEM_STATS_GEM_ID];
++	struct pon_dev *pdev = info->user_ptr[0];
++	struct pon_gem *gem;
++
++	if (GENL_REQ_ATTR_CHECK(info, PON_A_GEM_STATS_GEM_ID))
++		return -EINVAL;
++
++	gem = pon_gem_find(pdev, nla_get_u32(gem_id));
++	if (!gem) {
++		NL_SET_ERR_MSG_ATTR(info->extack, gem_id, "no such GEM port");
++		return -ENOENT;
++	}
++
++	return pon_nl_obj_reply(info, &gem->list, pon_nl_gem_stats_fill_pos);
++}
++
++/**
++ * pon_nl_gem_stats_get_dumpit() - handle the PON_CMD_GEM_STATS_GET dump
++ * @rsp: the skb to fill
++ * @cb: the dump state
++ *
++ * Return: the result of pon_nl_obj_dumpit().
++ */
++int pon_nl_gem_stats_get_dumpit(struct sk_buff *rsp,
++				struct netlink_callback *cb)
++{
++	return pon_nl_obj_dumpit(rsp, cb, offsetof(struct pon_dev, gems),
++				 pon_nl_gem_stats_fill_pos);
++}
++
+ /**
+  * pon_nl_omci_register_doit() - handle PON_CMD_OMCI_REGISTER
+  * @skb: the request
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -226,6 +226,26 @@ static int pon_test_gem_del(struct pon_dev *pdev, u16 gem_id,
+ 	return ctx->gem_del_err;
+ }
+ 
++/**
++ * pon_test_gem_stats() - the gem_stats op of the test MAC
++ * @pdev:	PON device structure
++ * @gem_id:	the GEM port ID, unused
++ * @stats:	filled in with the received frame count the test set
++ *
++ * Return: 0, or the error the test set.
++ */
++static int pon_test_gem_stats(struct pon_dev *pdev, u16 gem_id,
++			      struct pon_gem_stats *stats)
++{
++	struct pon_test_ctx *ctx = pon_test_drv(pdev);
++
++	if (ctx->gem_stats_err)
++		return ctx->gem_stats_err;
++	stats->rx_frames = ctx->gem_rx_frames;
++
++	return 0;
++}
++
+ /**
+  * pon_test_gem_xmit() - the gem_xmit op of the test MAC
+  * @pdev:	PON device structure
+@@ -297,6 +317,7 @@ const struct pon_dev_ops pon_test_ops = {
+ 	.tcont_channel	= pon_test_tcont_channel,
+ 	.gem_add	= pon_test_gem_add,
+ 	.gem_del	= pon_test_gem_del,
++	.gem_stats	= pon_test_gem_stats,
+ 	.omci_xmit	= pon_test_omci_xmit,
+ };
+ 
+@@ -305,6 +326,7 @@ const struct pon_dev_ops pon_test_ops_no_channel = {
+ 	.tcont_clear	= pon_test_tcont_clear,
+ 	.gem_add	= pon_test_gem_add,
+ 	.gem_del	= pon_test_gem_del,
++	.gem_stats	= pon_test_gem_stats,
+ 	.omci_xmit	= pon_test_omci_xmit,
+ };
+ 
+@@ -316,6 +338,7 @@ const struct pon_dev_ops pon_test_ops_full = {
+ 	.tcont_channel	= pon_test_tcont_channel,
+ 	.gem_add	= pon_test_gem_add,
+ 	.gem_del	= pon_test_gem_del,
++	.gem_stats	= pon_test_gem_stats,
+ 	.gem_xmit	= pon_test_gem_xmit,
+ 	.omci_xmit	= pon_test_omci_xmit,
+ 	.omci_verify	= pon_test_omci_verify,
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -71,6 +71,8 @@ struct pon_test_ctx {
+ 	int tcont_clear_err;
+ 	unsigned int gem_dels;
+ 	int gem_del_err;
++	u64 gem_rx_frames;
++	int gem_stats_err;
+ 	unsigned int gem_xmits;
+ 	u16 gem_xmit_id;
+ 	int gem_xmit_err;

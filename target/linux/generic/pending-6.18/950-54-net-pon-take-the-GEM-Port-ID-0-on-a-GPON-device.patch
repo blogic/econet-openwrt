@@ -1,0 +1,847 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 17:20:55 +0100
+Subject: [PATCH] net: pon: take the GEM Port-ID 0 on a GPON device
+
+ITU-T G.984.3 clause 5.5.5 defines the GEM Port-ID as a 12 bit number
+and reserves none. Clause 8.3.1 says that the Port-ID provides 4096
+unique traffic identifiers. The core refused the Port-ID 0 in the GPON
+mode, because an 802.1p mapper held 0 for a P-bit without a rule.
+
+Give the mapper PON_GEM_NONE for that. Its value is 65535, the idle
+XGEM Port-ID of G.9807.1 Table C.6.6. It is beyond the 12 bits of
+G.984.3, so it is never a GEM port. pon_map_table_init() fills a mapper
+with it. Take 0 in gem-new, gem-map-new, gem-stats-get and the gem link
+kind of a GPON device. The other modes keep their ranges.
+
+The header of the idle GEM frame of clause 8.3.2 is all zeros. A MAC
+that cannot tell a frame on Port-ID 0 from an idle frame refuses the
+Port-ID in its gem_add callback.
+
+KUnit cases send on GEM port 0 through a GEM device and a mapper, read
+its counters and resolve an offloaded flow onto it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |   9 +-
+ Documentation/networking/pon.rst     |  10 ++-
+ include/net/pon/gpon_ploam.h         |  11 +--
+ include/net/pon/types.h              |  11 ++-
+ net/pon/pon-nl-gen.c                 |   3 -
+ net/pon/pon.h                        |   1 +
+ net/pon/pon_gem.c                    |   2 +-
+ net/pon/pon_link.c                   |   4 +-
+ net/pon/pon_main.c                   |   3 +-
+ net/pon/pon_mapper.c                 |  26 +++++-
+ net/pon/pon_nl.c                     |   2 +-
+ net/pon/pon_offload.c                |   2 +-
+ net/pon/tests/conduit.c              |  29 +++++++
+ net/pon/tests/fixture.c              |   4 +-
+ net/pon/tests/gem.c                  |   3 -
+ net/pon/tests/mapper.c               | 125 +++++++++++++++++----------
+ net/pon/tests/nl.c                   |  92 +++++++++++++++++---
+ net/pon/tests/state.c                |   3 +-
+ 18 files changed, 244 insertions(+), 96 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -440,12 +440,11 @@ attribute-sets:
+           to the ONU-ID, OMCC only) and 65535 for the idle Port-ID, so an
+           assigned GEM port is 1021 to 65534. The table keeps 1021 and 1022
+           from an XG-PON ONU, so a device in the xg-pon mode takes 1023 to
+-          65534. A device in the gpon mode takes 1 to 4095, the twelve bit
+-          Port-ID of ITU-T G.984.3 clause 5.5.5 without 0. The kernel
+-          refuses a value outside the range of the mode.
++          65534. A device in the gpon mode takes 0 to 4095, the twelve bit
++          Port-ID of ITU-T G.984.3 clause 5.5.5. The kernel refuses a value
++          outside the range of the mode.
+         type: u32
+         checks:
+-          min: 1
+           max: 65534
+       -
+         name: dir
+@@ -570,7 +569,6 @@ attribute-sets:
+           for gem ID.
+         type: u32
+         checks:
+-          min: 1
+           max: 65534
+       -
+         name: pbit
+@@ -605,7 +603,6 @@ attribute-sets:
+           gem ID.
+         type: u32
+         checks:
+-          min: 1
+           max: 65534
+       -
+         name: rx-frames
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -59,10 +59,12 @@ GEM port
+   GEM port (equal to the ONU-ID, OMCI only) and 65535 for the idle GEM port,
+   so the uapi takes only 1021 to 65534. The GEM port ID of G.984.3 clause
+   5.5.5 is twelve bits and none is reserved, so a device in the GPON mode
+-  takes 1 to 4095. An 802.1p mapper holds 0 for a P-bit without a rule, which
+-  is why 0 is left out. The alloc-id follows the mode in the same way: a GPON
+-  device takes the default alloc-ids 0 to 253 and the assignable ones 256 to
+-  4095 of G.984.3 Table 5-2, every other mode those of G.9807.1 Table C.6.5.
++  takes 0 to 4095. The header of an idle GEM frame is all zeros (clause
++  8.3.2), so a MAC that cannot tell a frame on GEM port 0 from an idle frame
++  refuses that port in ``gem_add``. The alloc-id follows the mode in the same
++  way: a GPON device takes the default alloc-ids 0 to 253 and the assignable
++  ones 256 to 4095 of G.984.3 Table 5-2, every other mode those of G.9807.1
++  Table C.6.5.
+ 
+ Two more objects support them:
+ 
+--- a/include/net/pon/gpon_ploam.h
++++ b/include/net/pon/gpon_ploam.h
+@@ -142,15 +142,16 @@ enum pon_gpon_alloc_id {
+ 
+ /**
+  * enum pon_gpon_gem_port_id - the GEM Port-ID range of a G-PON
+- * @PON_GPON_GEM_PORT_ID_MIN: the first GEM Port-ID the core takes
++ * @PON_GPON_GEM_PORT_ID_MIN: the first GEM Port-ID
+  * @PON_GPON_GEM_PORT_ID_MAX: the last GEM Port-ID. The Port-ID is twelve bits
+  *
+- * ITU-T G.984.3 clause 5.5.5 reserves no GEM Port-ID. The core leaves out 0,
+- * the Port-ID of the idle GEM frame of clause 8.3.2, because an 802.1p mapper
+- * holds 0 for a P-bit that has no rule.
++ * ITU-T G.984.3 clause 5.5.5 reserves no GEM Port-ID and clause 8.3.1 counts
++ * 4096 of them. The header of the idle GEM frame of clause 8.3.2 is all
++ * zeros, so a MAC that cannot tell a frame on Port-ID 0 from an idle frame
++ * refuses that Port-ID in its gem_add callback.
+  */
+ enum pon_gpon_gem_port_id {
+-	PON_GPON_GEM_PORT_ID_MIN	= 1,
++	PON_GPON_GEM_PORT_ID_MIN	= 0,
+ 	PON_GPON_GEM_PORT_ID_MAX	= 4095,
+ };
+ 
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -26,8 +26,12 @@ struct pon_work;
+ #define PON_ALARM_COUNT		(PON_ALARM_LCDG + 1)
+ #define PON_TX_CHANNELS		(U8_MAX + 1)
+ 
+-/* Every GEM port, where one GEM port id is asked for. 65535 is never one. */
++/* PON_GEM_ANY is every GEM port, where one GEM port id is asked for.
++ * PON_GEM_NONE is no GEM port, where an 802.1p mapper holds one for a P-bit.
++ * 65535 is never one.
++ */
+ #define PON_GEM_ANY		0xffff
++#define PON_GEM_NONE		0xffff
+ 
+ typedef void (*pon_work_func_t)(struct pon_dev *pdev, struct pon_work *work);
+ 
+@@ -180,8 +184,9 @@ struct pon_gem_map_cfg {
+ 
+ /**
+  * struct pon_map_table - the GEM port of each P-bit of one 802.1p mapper
+- * @gem: the GEM port id of each P-bit, 0 when no rule maps it. Written with
+- *	 the instance lock held, read without it on the transmit path
++ * @gem: the GEM port id of each P-bit, PON_GEM_NONE when no rule maps it.
++ *	 Written with the instance lock held, read without it on the transmit
++ *	 path
+  */
+ struct pon_map_table {
+ 	u16 gem[PON_MAP_PBITS];
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -17,7 +17,6 @@ static const struct netlink_range_validation pon_a_tcont_index_range = {
+ };
+ 
+ static const struct netlink_range_validation pon_a_gem_id_range = {
+-	.min	= 1ULL,
+ 	.max	= 65534ULL,
+ };
+ 
+@@ -30,7 +29,6 @@ static const struct netlink_range_validation pon_a_gem_push_tpid_range = {
+ };
+ 
+ static const struct netlink_range_validation pon_a_gem_map_gem_id_range = {
+-	.min	= 1ULL,
+ 	.max	= 65534ULL,
+ };
+ 
+@@ -40,7 +38,6 @@ static const struct netlink_range_validation pon_a_gem_map_ifindex_range = {
+ };
+ 
+ static const struct netlink_range_validation pon_a_gem_stats_gem_id_range = {
+-	.min	= 1ULL,
+ 	.max	= 65534ULL,
+ };
+ 
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -259,6 +259,7 @@ struct pon_map_table *pon_map_table_of(struct pon_dev *pdev,
+ int pon_map_gem_claim(struct pon_dev *pdev, const struct pon_gem_map_cfg *cfg,
+ 		      struct netlink_ext_ack *extack);
+ void pon_map_gem_release(struct pon_dev *pdev, u16 gem_id);
++void pon_map_table_init(struct pon_map_table *table);
+ u16 pon_map_table_gem(const struct pon_map_table *table,
+ 		      const struct sk_buff *skb);
+ int pon_map_table_flow_gem(const struct pon_map_table *table,
+--- a/net/pon/pon_gem.c
++++ b/net/pon/pon_gem.c
+@@ -166,7 +166,7 @@ static struct pon_gem *pon_gem_link_target(struct pon_dev *pdev,
+  * @extack:	netlink extended ack for the reason of a refusal
+  *
+  * The pon_link_check_t of the "gem" rtnl_link_ops. Keeps the GEM port id the
+- * request named. The policy limits it to the GEM Port-IDs of every mode, 1
++ * request named. The policy limits it to the GEM Port-IDs of every mode, 0
+  * to 65534. The mode of the device needs no check here, because gem-new made
+  * it for the GEM object that the interface is created for.
+  *
+--- a/net/pon/pon_link.c
++++ b/net/pon/pon_link.c
+@@ -12,7 +12,7 @@
+ /**
+  * pon_link_xmit() - send one frame of a PON link on a GEM port
+  * @dev:	a GEM or gem-mapper network device
+- * @gem_id:	the GEM port, 0 when nothing maps the frame
++ * @gem_id:	the GEM port, PON_GEM_NONE when nothing maps the frame
+  * @skb:	the frame
+  *
+  * The driver's gem_xmit callback stamps the GEM port into the descriptor.
+@@ -34,7 +34,7 @@ netdev_tx_t pon_link_xmit(struct net_device *dev, u16 gem_id,
+ 
+ 	rcu_read_lock();
+ 	ops = READ_ONCE(pdev->ops);
+-	if (!gem_id || !ops || !ops->gem_xmit) {
++	if (gem_id == PON_GEM_NONE || !ops || !ops->gem_xmit) {
+ 		rcu_read_unlock();
+ 		DEV_STATS_INC(dev, tx_dropped);
+ 		kfree_skb_reason(skb, SKB_DROP_REASON_DEV_READY);
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -241,6 +241,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 	INIT_LIST_HEAD(&pdev->tconts);
+ 	INIT_LIST_HEAD(&pdev->gems);
+ 	INIT_LIST_HEAD(&pdev->gem_maps);
++	pon_map_table_init(&pdev->map);
+ 	xa_init(&pdev->gem_netdevs);
+ 	xa_init(&pdev->mapper_netdevs);
+ 	xa_init(&pdev->gem_mappers);
+@@ -399,7 +400,7 @@ void pon_dev_unregister(struct pon_dev *pdev)
+ 		list_del(&map->list);
+ 		kfree(map);
+ 	}
+-	memset(&pdev->map, 0, sizeof(pdev->map));
++	pon_map_table_init(&pdev->map);
+ 
+ 	rcu_assign_pointer(pdev->main_netdev->pon_dev, NULL);
+ 
+--- a/net/pon/pon_mapper.c
++++ b/net/pon/pon_mapper.c
+@@ -41,13 +41,30 @@ static u8 pon_map_pbit(const struct sk_buff *skb)
+ 	return skb->priority % PON_MAP_PBITS;
+ }
+ 
++/**
++ * pon_map_table_init() - leave an 802.1p mapper without a rule
++ * @table:	the mapper
++ *
++ * Context: Before a frame can reach the mapper, or with the instance lock
++ * held.
++ */
++void pon_map_table_init(struct pon_map_table *table)
++{
++	unsigned int pbit;
++
++	for (pbit = 0; pbit < PON_MAP_PBITS; pbit++)
++		WRITE_ONCE(table->gem[pbit], PON_GEM_NONE);
++}
++EXPORT_SYMBOL_IF_KUNIT(pon_map_table_init);
++
+ /**
+  * pon_map_table_gem() - the GEM port an 802.1p mapper sends a frame on
+  * @table:	the mapper
+  * @skb:	the frame, data at the Ethernet header
+  *
+  * Context: The transmit path, without the instance lock.
+- * Return: the GEM port id, or 0 when no rule maps the P-bit of the frame.
++ * Return: the GEM port id, or PON_GEM_NONE when no rule maps the P-bit of the
++ * frame.
+  */
+ u16 pon_map_table_gem(const struct pon_map_table *table,
+ 		      const struct sk_buff *skb)
+@@ -84,7 +101,7 @@ int pon_map_table_flow_gem(const struct pon_map_table *table,
+ 				return -ENOENT;
+ 	}
+ 
+-	if (!gem)
++	if (gem == PON_GEM_NONE)
+ 		return -ENOENT;
+ 
+ 	*gem_id = gem;
+@@ -112,7 +129,7 @@ int pon_dev_map_gem(struct pon_dev *pdev, const struct sk_buff *skb,
+ {
+ 	u16 gem = pon_map_table_gem(&pdev->map, skb);
+ 
+-	if (!gem)
++	if (gem == PON_GEM_NONE)
+ 		return -ENOENT;
+ 
+ 	*gem_id = gem;
+@@ -275,6 +292,9 @@ struct pon_map_table *pon_map_table_of(struct pon_dev *pdev,
+  */
+ static void pon_mapper_dev_setup(struct net_device *dev)
+ {
++	struct pon_mapper_priv *priv = netdev_priv(dev);
++
++	pon_map_table_init(&priv->table);
+ 	pon_link_dev_setup(dev, &pon_mapper_netdev_ops);
+ }
+ 
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -2064,7 +2064,7 @@ int pon_nl_gem_map_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 		return -ENOENT;
+ 	}
+ 
+-	WRITE_ONCE(table->gem[cfg.pbit], 0);
++	WRITE_ONCE(table->gem[cfg.pbit], PON_GEM_NONE);
+ 	pon_conduit_flow_flush(pdev, cfg.gem_id);
+ 	pon_nl_notify_gem_map(pdev, map, PON_CMD_GEM_MAP_DEL_NTF);
+ 	list_del(&map->list);
+--- a/net/pon/pon_offload.c
++++ b/net/pon/pon_offload.c
+@@ -154,7 +154,7 @@ pon_offload_map_push(struct pon_dev *pdev, const struct pon_map_table *table)
+ 	unsigned int pbit;
+ 
+ 	for (pbit = 0; pbit < PON_MAP_PBITS; pbit++) {
+-		if (!table->gem[pbit])
++		if (table->gem[pbit] == PON_GEM_NONE)
+ 			continue;
+ 
+ 		gem = pon_gem_find(pdev, table->gem[pbit]);
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -2331,6 +2331,34 @@ static void pon_offload_info_mapper_push_unmapped_test(struct kunit *test)
+ 			-EOPNOTSUPP);
+ }
+ 
++static void pon_offload_info_mapper_push_gem_zero_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_netdev_info info = {
++		.gem_id = T_GEM_ID,
++	};
++	struct pon_flow_key key = {};
++	struct pon_gem *gem;
++
++	mutex_lock(&ctx->pdev->lock);
++	ctx->pdev->mode = PON_MODE_GPON;
++	mutex_unlock(&ctx->pdev->lock);
++
++	t_offload_link_up(test);
++	gem = pon_test_gem_new(test, PON_GPON_GEM_PORT_ID_MIN, T_TCONT_INDEX,
++			       T_TCONT_ALLOC_ID);
++	pon_test_gem_map_new(test, PON_GPON_GEM_PORT_ID_MIN, T_PUSH_PBIT);
++
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), -ENOENT);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 0);
++
++	t_gem_push_set(ctx, gem, T_PUSH_VID);
++	KUNIT_EXPECT_EQ(test, t_info_get(ctx->netdev, &key, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.gem_id, PON_GPON_GEM_PORT_ID_MIN);
++	t_tag_expect(test, &info, ETH_P_8021Q, T_PUSH_VID, T_PUSH_PBIT);
++	KUNIT_EXPECT_EQ(test, pon_test_rx_tag_get(ctx->netdev), 1);
++}
++
+ static void pon_offload_blocked_push_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -4055,6 +4083,7 @@ static struct kunit_case pon_conduit_test_cases[] = {
+ 	KUNIT_CASE(pon_offload_info_tagged_test),
+ 	KUNIT_CASE(pon_offload_info_mapper_push_test),
+ 	KUNIT_CASE(pon_offload_info_mapper_push_unmapped_test),
++	KUNIT_CASE(pon_offload_info_mapper_push_gem_zero_test),
+ 	KUNIT_CASE(pon_offload_blocked_push_test),
+ 	KUNIT_CASE(pon_offload_info_flow_vid_test),
+ 	KUNIT_CASE(pon_offload_info_flow_vid_refused_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -1582,12 +1582,12 @@ void pon_test_gem_map_new(struct kunit *test, u16 gem_id, u8 pbit)
+  * The test fails when the device has no map table.
+  *
+  * Context: Takes @ctx->pdev->lock.
+- * Return: the GEM port ID, or 0 when the P-bit maps to none.
++ * Return: the GEM port ID, or PON_GEM_NONE when the P-bit maps to none.
+  */
+ u16 pon_test_map_gem(struct pon_test_ctx *ctx, u32 ifindex, u8 pbit)
+ {
+ 	struct pon_map_table *table;
+-	u16 gem = 0;
++	u16 gem = PON_GEM_NONE;
+ 
+ 	mutex_lock(&ctx->pdev->lock);
+ 	table = pon_map_table_get(ctx->pdev, ifindex);
+--- a/net/pon/tests/gem.c
++++ b/net/pon/tests/gem.c
+@@ -348,9 +348,6 @@ static int t_gem_id_validate(struct kunit *test, u32 gem_id)
+ 
+ static void pon_gem_id_range_test(struct kunit *test)
+ {
+-	KUNIT_EXPECT_EQ(test,
+-			t_gem_id_validate(test, PON_GPON_GEM_PORT_ID_MIN - 1),
+-			-ERANGE);
+ 	KUNIT_EXPECT_EQ(test,
+ 			t_gem_id_validate(test, PON_GPON_GEM_PORT_ID_MIN), 0);
+ 	KUNIT_EXPECT_EQ(test,
+--- a/net/pon/tests/mapper.c
++++ b/net/pon/tests/mapper.c
+@@ -22,7 +22,7 @@
+ 
+ #define T_UNMAPPED_PBIT		0
+ #define T_VID			100
+-#define T_GEM_NONE		U16_MAX
++#define T_GEM_UNTOUCHED		(T_GEM_ID - 1)
+ 
+ /**
+  * t_frame_tagged() - build a frame with one VLAN tag
+@@ -61,6 +61,26 @@ static struct sk_buff *t_frame_untagged(struct kunit *test, u32 priority)
+ 	return skb;
+ }
+ 
++/**
++ * t_table() - build a map table with two mapped P-bits
++ * @gem_id:		the GEM port ID of T_PBIT
++ * @other_gem_id:	the GEM port ID of T_OTHER_PBIT
++ *
++ * Every other P-bit holds PON_GEM_NONE.
++ *
++ * Return: the map table.
++ */
++static struct pon_map_table t_table(u16 gem_id, u16 other_gem_id)
++{
++	struct pon_map_table table;
++
++	pon_map_table_init(&table);
++	table.gem[T_PBIT] = gem_id;
++	table.gem[T_OTHER_PBIT] = other_gem_id;
++
++	return table;
++}
++
+ /**
+  * t_lookup() - map a frame to a GEM port and free it
+  * @table:	the map table
+@@ -79,12 +99,7 @@ static u16 t_lookup(const struct pon_map_table *table, struct sk_buff *skb)
+ 
+ static void pon_mapper_lookup_hwaccel_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {
+-		.gem = {
+-			[T_PBIT] = T_GEM_ID,
+-			[T_OTHER_PBIT] = T_GEM_ID + 1,
+-		},
+-	};
++	struct pon_map_table table = t_table(T_GEM_ID, T_GEM_ID + 1);
+ 	struct sk_buff *skb;
+ 
+ 	skb = t_frame_tagged(test, htons(ETH_P_8021Q), T_OTHER_PBIT);
+@@ -97,12 +112,7 @@ static void pon_mapper_lookup_hwaccel_test(struct kunit *test)
+ 
+ static void pon_mapper_lookup_header_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {
+-		.gem = {
+-			[T_PBIT] = T_GEM_ID,
+-			[T_OTHER_PBIT] = T_GEM_ID + 1,
+-		},
+-	};
++	struct pon_map_table table = t_table(T_GEM_ID, T_GEM_ID + 1);
+ 	struct sk_buff *skb;
+ 
+ 	skb = t_frame_tagged(test, htons(ETH_P_8021Q), T_PBIT);
+@@ -115,17 +125,12 @@ static void pon_mapper_lookup_header_test(struct kunit *test)
+ 
+ 	skb = t_frame_tagged(test, htons(ETH_P_8021Q), T_UNMAPPED_PBIT);
+ 	skb->priority = T_PBIT;
+-	KUNIT_EXPECT_EQ(test, t_lookup(&table, skb), 0);
++	KUNIT_EXPECT_EQ(test, t_lookup(&table, skb), PON_GEM_NONE);
+ }
+ 
+ static void pon_mapper_lookup_priority_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {
+-		.gem = {
+-			[T_PBIT] = T_GEM_ID,
+-			[T_OTHER_PBIT] = T_GEM_ID + 1,
+-		},
+-	};
++	struct pon_map_table table = t_table(T_GEM_ID, T_GEM_ID + 1);
+ 
+ 	KUNIT_EXPECT_EQ(test,
+ 			t_lookup(&table, t_frame_untagged(test, T_OTHER_PBIT)),
+@@ -140,27 +145,23 @@ static void pon_mapper_lookup_priority_test(struct kunit *test)
+ 
+ static void pon_mapper_lookup_unmapped_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {
+-		.gem = {
+-			[T_PBIT] = T_GEM_ID,
+-		},
+-	};
++	struct pon_map_table table = t_table(T_GEM_ID, PON_GEM_NONE);
+ 
+ 	KUNIT_EXPECT_EQ(test,
+ 			t_lookup(&table, t_frame_untagged(test, T_OTHER_PBIT)),
+-			0);
++			PON_GEM_NONE);
+ 
+ 	KUNIT_EXPECT_EQ(test,
+ 			t_lookup(&table,
+ 				 t_frame_tagged(test, htons(ETH_P_8021Q),
+ 						T_OTHER_PBIT)),
+-			0);
++			PON_GEM_NONE);
+ }
+ 
+ static void pon_mapper_dev_map_gem_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+-	u16 gem_id = T_GEM_NONE;
++	u16 gem_id = T_GEM_UNTOUCHED;
+ 	struct sk_buff *skb;
+ 
+ 	skb = t_frame_untagged(test, T_PBIT);
+@@ -178,26 +179,21 @@ static void pon_mapper_dev_map_gem_test(struct kunit *test)
+  * t_flow() - map a flow to a GEM port
+  * @table:	the map table
+  * @key:	what the flow rule knows of the frames
+- * @gem_id:	set to T_GEM_NONE, then filled in on success
++ * @gem_id:	set to T_GEM_UNTOUCHED, then filled in on success
+  *
+  * Return: what pon_map_table_flow_gem() answered.
+  */
+ static int t_flow(const struct pon_map_table *table,
+ 		  const struct pon_flow_key *key, u16 *gem_id)
+ {
+-	*gem_id = T_GEM_NONE;
++	*gem_id = T_GEM_UNTOUCHED;
+ 
+ 	return pon_map_table_flow_gem(table, key, gem_id);
+ }
+ 
+ static void pon_mapper_flow_pbit_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {
+-		.gem = {
+-			[T_PBIT] = T_GEM_ID,
+-			[T_OTHER_PBIT] = T_GEM_ID + 1,
+-		},
+-	};
++	struct pon_map_table table = t_table(T_GEM_ID, T_GEM_ID + 1);
+ 	struct pon_flow_key key = {
+ 		.pbit = T_PBIT,
+ 		.pbit_valid = true,
+@@ -213,16 +209,17 @@ static void pon_mapper_flow_pbit_test(struct kunit *test)
+ 
+ 	key.pbit = T_UNMAPPED_PBIT;
+ 	KUNIT_EXPECT_EQ(test, t_flow(&table, &key, &gem_id), -ENOENT);
+-	KUNIT_EXPECT_EQ(test, gem_id, T_GEM_NONE);
++	KUNIT_EXPECT_EQ(test, gem_id, T_GEM_UNTOUCHED);
+ }
+ 
+ static void pon_mapper_flow_untagged_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {};
+ 	struct pon_flow_key key = {};
++	struct pon_map_table table;
+ 	unsigned int pbit;
+ 	u16 gem_id;
+ 
++	pon_map_table_init(&table);
+ 	KUNIT_EXPECT_EQ(test, t_flow(&table, &key, &gem_id), -ENOENT);
+ 
+ 	for (pbit = 0; pbit < PON_MAP_PBITS; pbit++)
+@@ -232,11 +229,16 @@ static void pon_mapper_flow_untagged_test(struct kunit *test)
+ 
+ 	table.gem[PON_MAP_PBITS - 1] = T_GEM_ID + 1;
+ 	KUNIT_EXPECT_EQ(test, t_flow(&table, &key, &gem_id), -ENOENT);
+-	KUNIT_EXPECT_EQ(test, gem_id, T_GEM_NONE);
++	KUNIT_EXPECT_EQ(test, gem_id, T_GEM_UNTOUCHED);
+ 
+ 	table.gem[PON_MAP_PBITS - 1] = T_GEM_ID;
+-	table.gem[0] = 0;
++	table.gem[0] = PON_GEM_NONE;
+ 	KUNIT_EXPECT_EQ(test, t_flow(&table, &key, &gem_id), -ENOENT);
++
++	for (pbit = 0; pbit < PON_MAP_PBITS; pbit++)
++		table.gem[pbit] = PON_GPON_GEM_PORT_ID_MIN;
++	KUNIT_EXPECT_EQ(test, t_flow(&table, &key, &gem_id), 0);
++	KUNIT_EXPECT_EQ(test, gem_id, PON_GPON_GEM_PORT_ID_MIN);
+ }
+ 
+ /**
+@@ -295,7 +297,8 @@ static void pon_mapper_newlink_test(struct kunit *test)
+ 	KUNIT_EXPECT_NOT_NULL(test, table);
+ 	KUNIT_EXPECT_PTR_NE(test, table, &ctx->pdev->map);
+ 	if (table)
+-		KUNIT_EXPECT_NULL(test, memchr_inv(table, 0, sizeof(*table)));
++		KUNIT_EXPECT_NULL(test, memchr_inv(table, U8_MAX,
++						   sizeof(*table)));
+ 	mutex_unlock(&ctx->pdev->lock);
+ 
+ 	pon_test_link_del(dev);
+@@ -426,6 +429,38 @@ static void pon_mapper_xmit_test(struct kunit *test)
+ 	pon_test_link_del(dev);
+ }
+ 
++static void pon_mapper_xmit_gem_zero_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_gem_map_cfg cfg = {
++		.gem_id = PON_GPON_GEM_PORT_ID_MIN,
++		.pbit = T_PBIT,
++	};
++	u16 gem_id = T_GEM_UNTOUCHED;
++	struct net_device *dev;
++	struct sk_buff *skb;
++
++	dev = pon_test_mapper_link_new(test);
++	cfg.ifindex = dev->ifindex;
++	pon_test_gem_map_add(test, &cfg);
++	pon_test_gem_map_new(test, PON_GPON_GEM_PORT_ID_MIN, T_OTHER_PBIT);
++
++	ctx->gem_xmit_id = T_GEM_UNTOUCHED;
++	pon_test_xmit(test, dev, t_frame_untagged(test, T_PBIT));
++	KUNIT_EXPECT_EQ(test, ctx->gem_xmits, 1);
++	KUNIT_EXPECT_EQ(test, ctx->gem_xmit_id, PON_GPON_GEM_PORT_ID_MIN);
++	pon_test_xmit(test, dev, t_frame_untagged(test, T_OTHER_PBIT));
++	KUNIT_EXPECT_EQ(test, ctx->gem_xmits, 1);
++	pon_test_tx_expect(test, dev, 1, 1, 0);
++
++	skb = t_frame_untagged(test, T_OTHER_PBIT);
++	KUNIT_EXPECT_EQ(test, pon_dev_map_gem(ctx->pdev, skb, &gem_id), 0);
++	KUNIT_EXPECT_EQ(test, gem_id, PON_GPON_GEM_PORT_ID_MIN);
++	kfree_skb(skb);
++
++	pon_test_link_del(dev);
++}
++
+ static void pon_mapper_xmit_unmapped_test(struct kunit *test)
+ {
+ 	struct net_device *dev = t_xmit_mapper_new(test);
+@@ -458,12 +493,7 @@ static void pon_mapper_xmit_no_op_test(struct kunit *test)
+ 
+ static void pon_mapper_lookup_short_test(struct kunit *test)
+ {
+-	struct pon_map_table table = {
+-		.gem = {
+-			[T_PBIT] = T_GEM_ID,
+-			[T_OTHER_PBIT] = T_GEM_ID + 1,
+-		},
+-	};
++	struct pon_map_table table = t_table(T_GEM_ID, T_GEM_ID + 1);
+ 	struct sk_buff *skb;
+ 	struct ethhdr *eth;
+ 
+@@ -549,6 +579,7 @@ static struct kunit_case pon_mapper_test_cases[] = {
+ 	KUNIT_CASE(pon_mapper_newlink_unregistered_test),
+ 	KUNIT_CASE(pon_mapper_dellink_test),
+ 	KUNIT_CASE(pon_mapper_xmit_test),
++	KUNIT_CASE(pon_mapper_xmit_gem_zero_test),
+ 	KUNIT_CASE(pon_mapper_xmit_unmapped_test),
+ 	KUNIT_CASE(pon_mapper_xmit_no_op_test),
+ 	KUNIT_CASE(pon_mapper_lookup_short_test),
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2026 John Crispin <john@phrozen.org> */
+ 
+ #include <kunit/test.h>
++#include <linux/if_ether.h>
+ #include <linux/limits.h>
+ #include <linux/list.h>
+ #include <linux/rtnetlink.h>
+@@ -1809,7 +1810,8 @@ static void pon_nl_gem_map_new_test(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID,
+ 					 T_PBIT), 0);
+ 	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), T_GEM_ID);
+-	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_OTHER_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_OTHER_PBIT),
++			PON_GEM_NONE);
+ 
+ 	ntf = pon_test_nl_ntf(ctx, PON_CMD_GEM_MAP_ADD_NTF);
+ 	KUNIT_ASSERT_NOT_NULL(test, ntf);
+@@ -1869,7 +1871,8 @@ static void pon_nl_gem_map_no_mapper_test(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, t_map(ctx, PON_CMD_GEM_MAP_DEL, T_GEM_ID, T_PBIT,
+ 				    T_BAD_IFINDEX), -ENODEV);
+ 	KUNIT_EXPECT_EQ(test, t_map_count(ctx, NULL), 0);
+-	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT),
++			PON_GEM_NONE);
+ 
+ 	pon_test_link_del(gem_dev);
+ }
+@@ -1901,7 +1904,8 @@ static void pon_nl_gem_map_del_exact_test(struct kunit *test)
+ 
+ 	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_DEL, T_GEM_ID,
+ 					 T_PBIT), 0);
+-	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT),
++			PON_GEM_NONE);
+ 	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_OTHER_PBIT), T_GEM_ID);
+ 	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_DEL, T_GEM_ID,
+ 					 T_PBIT), -ENOENT);
+@@ -1967,7 +1971,8 @@ static void pon_nl_gem_map_mapper_test(struct kunit *test)
+ 	KUNIT_ASSERT_EQ(test, t_map(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID, T_PBIT,
+ 				    ifindex), 0);
+ 	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, ifindex, T_PBIT), T_GEM_ID);
+-	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT),
++			PON_GEM_NONE);
+ 	tb = t_map_first(ctx);
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_MAP_IFINDEX]);
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_MAP_IFINDEX]), ifindex);
+@@ -1982,7 +1987,8 @@ static void pon_nl_gem_map_mapper_test(struct kunit *test)
+ 					 T_PBIT), -ENOENT);
+ 	KUNIT_EXPECT_EQ(test, t_map(ctx, PON_CMD_GEM_MAP_DEL, T_GEM_ID, T_PBIT,
+ 				    ifindex), 0);
+-	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, ifindex, T_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, ifindex, T_PBIT),
++			PON_GEM_NONE);
+ 	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), T_GEM_ID + 1);
+ 
+ 	pon_test_link_del(mapper);
+@@ -2115,8 +2121,9 @@ static void pon_nl_gem_map_busy_test(struct kunit *test)
+ 					 T_PBIT), -EBUSY);
+ 	KUNIT_EXPECT_EQ(test, t_map_count(ctx, NULL), 1);
+ 	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, second->ifindex, T_PBIT),
+-			0);
+-	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), 0);
++			PON_GEM_NONE);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT),
++			PON_GEM_NONE);
+ 	t_map_rx_expect(test, first);
+ 
+ 	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID + 1,
+@@ -2154,21 +2161,35 @@ static void pon_nl_gem_map_unregister_test(struct kunit *test)
+ }
+ 
+ /**
+- * t_gem_stats_get() - read the counters of T_GEM_ID with gem-stats-get
++ * t_gem_stats_get_id() - read the counters of a GEM port with gem-stats-get
+  * @ctx:	the test context
++ * @gem_id:	the GEM port ID
+  * @tb:		filled in with the attributes of the reply
+  *
+  * Return: what t_get() answered.
+  */
+-static int t_gem_stats_get(struct pon_test_ctx *ctx, struct nlattr **tb)
++static int t_gem_stats_get_id(struct pon_test_ctx *ctx, u32 gem_id,
++			      struct nlattr **tb)
+ {
+ 	struct sk_buff *skb = t_msg(ctx, PON_CMD_GEM_STATS_GET);
+ 
+-	t_put_u32(ctx, skb, PON_A_GEM_STATS_GEM_ID, T_GEM_ID);
++	t_put_u32(ctx, skb, PON_A_GEM_STATS_GEM_ID, gem_id);
+ 
+ 	return t_get(ctx, skb, tb, PON_A_GEM_STATS_MAX);
+ }
+ 
++/**
++ * t_gem_stats_get() - read the counters of T_GEM_ID with gem-stats-get
++ * @ctx:	the test context
++ * @tb:		filled in with the attributes of the reply
++ *
++ * Return: what t_get() answered.
++ */
++static int t_gem_stats_get(struct pon_test_ctx *ctx, struct nlattr **tb)
++{
++	return t_gem_stats_get_id(ctx, T_GEM_ID, tb);
++}
++
+ static void pon_nl_gem_stats_zeroed_test(struct kunit *test)
+ {
+ 	struct nlattr *tb[PON_A_GEM_STATS_MAX + 1];
+@@ -4508,9 +4529,6 @@ static void pon_nl_gpon_gem_new_id_range_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+ 
+-	KUNIT_EXPECT_EQ(test,
+-			t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN - 1),
+-			-ERANGE);
+ 	KUNIT_EXPECT_EQ(test,
+ 			t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MAX + 1),
+ 			-ERANGE);
+@@ -4569,6 +4587,52 @@ static void pon_nl_gpon_gem_map_id_range_test(struct kunit *test)
+ 					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT), 0);
+ 	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT),
+ 			PON_GPON_GEM_PORT_ID_MIN);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_OTHER_PBIT),
++			PON_GEM_NONE);
++
++	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_DEL,
++					 PON_GPON_GEM_PORT_ID_MIN, T_PBIT), 0);
++	KUNIT_EXPECT_EQ(test, pon_test_map_gem(ctx, 0, T_PBIT), PON_GEM_NONE);
++}
++
++static void pon_nl_gpon_gem_stats_id_zero_test(struct kunit *test)
++{
++	struct nlattr *tb[PON_A_GEM_STATS_MAX + 1];
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test,
++			t_gem_stats_get_id(ctx, PON_GPON_GEM_PORT_ID_MIN, tb),
++			-ENOENT);
++
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN),
++			0);
++	ctx->gem_rx_frames = T_RX_FRAMES;
++	KUNIT_ASSERT_EQ(test,
++			t_gem_stats_get_id(ctx, PON_GPON_GEM_PORT_ID_MIN, tb),
++			0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_STATS_GEM_ID]),
++			PON_GPON_GEM_PORT_ID_MIN);
++	KUNIT_EXPECT_EQ(test, nla_get_uint(tb[PON_A_GEM_STATS_RX_FRAMES]),
++			T_RX_FRAMES);
++}
++
++static void pon_nl_gpon_gem_link_id_zero_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++
++	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, PON_GPON_GEM_PORT_ID_MIN),
++			0);
++	dev = pon_test_gem_link_new(test, PON_GPON_GEM_PORT_ID_MIN);
++	KUNIT_EXPECT_PTR_EQ(test, xa_load(&ctx->pdev->gem_netdevs,
++					  PON_GPON_GEM_PORT_ID_MIN), dev);
++
++	ctx->gem_xmit_id = T_GEM_ID;
++	pon_test_xmit(test, dev, pon_test_frame(test, ETH_ZLEN));
++	KUNIT_EXPECT_EQ(test, ctx->gem_xmits, 1);
++	KUNIT_EXPECT_EQ(test, ctx->gem_xmit_id, PON_GPON_GEM_PORT_ID_MIN);
++
++	pon_test_link_del(dev);
+ }
+ 
+ static void pon_nl_gem_map_id_not_gpon_test(struct kunit *test)
+@@ -4776,6 +4840,8 @@ static struct kunit_case pon_nl_gpon_test_cases[] = {
+ 	KUNIT_CASE(pon_nl_gpon_gem_new_key_ring_test),
+ 	KUNIT_CASE(pon_nl_gpon_bcast_key_set_test),
+ 	KUNIT_CASE(pon_nl_gpon_gem_map_id_range_test),
++	KUNIT_CASE(pon_nl_gpon_gem_stats_id_zero_test),
++	KUNIT_CASE(pon_nl_gpon_gem_link_id_zero_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_pad_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_mode_test),
+--- a/net/pon/tests/state.c
++++ b/net/pon/tests/state.c
+@@ -1034,7 +1034,8 @@ static void pon_unregister_teardown_test(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&pdev->tconts));
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&pdev->gems));
+ 	KUNIT_EXPECT_TRUE(test, list_empty(&pdev->gem_maps));
+-	KUNIT_EXPECT_NULL(test, memchr_inv(&pdev->map, 0, sizeof(pdev->map)));
++	KUNIT_EXPECT_NULL(test, memchr_inv(&pdev->map, U8_MAX,
++					   sizeof(pdev->map)));
+ 	KUNIT_EXPECT_FALSE(test, timer_pending(&pdev->fec_work.timer));
+ 	mutex_unlock(&pdev->lock);
+ }

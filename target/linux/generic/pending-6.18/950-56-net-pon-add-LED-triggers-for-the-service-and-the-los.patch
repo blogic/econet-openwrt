@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:03:13 +0100
+Subject: [PATCH] net: pon: add LED triggers for the service and the loss of
+ signal
+
+An ONU has an LED for the registration and one for the optical signal.
+The netdev trigger shows neither: the carrier of the data interface also
+needs a running conduit, stays up in O6 and shows only while the
+interface is up.
+
+Register two simple triggers for each PON device. The service trigger is
+on in O5 while a GEM port rides a T-CONT that has a transmit channel.
+The los trigger is on while the lods alarm is raised, which in the GPON
+mode covers LOS and LOF. The names start with the name of the data
+interface, so that a device tree can use them as default triggers.
+
+The lods alarm follows the PON PCS also while the link is not enabled. A
+receiver that a stop turned off has no downstream synchronization, so
+the alarm and the los trigger are on then.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  22 ++++++
+ include/net/pon/types.h          |  18 +++++
+ net/pon/Makefile                 |   1 +
+ net/pon/pon.h                    |   5 ++
+ net/pon/pon_alarm.c              |   3 +-
+ net/pon/pon_led.c                |  99 ++++++++++++++++++++++++++
+ net/pon/pon_main.c               |   4 ++
+ net/pon/pon_state.c              |  12 +++-
+ net/pon/tests/.kunitconfig       |   3 +
+ net/pon/tests/state.c            | 118 +++++++++++++++++++++++++++++++
+ 10 files changed, 281 insertions(+), 4 deletions(-)
+ create mode 100644 net/pon/pon_led.c
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -192,6 +192,25 @@ conduit must be paired with the device and up as well. The core follows the
+ conduit with a netdev notifier: the carrier falls when the conduit starts to go
+ down and when its driver takes it back.
+ 
++LED triggers
++============
++
++The core registers two LED triggers for each PON device. Their names start with
++the name that the data interface has when the driver creates the device, so a
++device tree can name them in ``linux,default-trigger``. A later rename of the
++interface does not change them.
++
++``pon0-service``
++  On in O5 while at least one GEM port rides an alloc-id that has a channel:
++  the OLT provisioned a service. The GEM port of the OMCC does not count. The
++  administrative state of the data interface and the conduit have no effect.
++
++``pon0-los``
++  On while the ``lods`` alarm is raised. The alarm follows the PON PCS also
++  while the link is not enabled: the core reads the level after a stop and
++  with each report of the PCS. A receiver that a stop turned off has no
++  downstream synchronization, so the alarm is raised then.
++
+ 802.1p mappers
+ ==============
+ 
+@@ -788,6 +807,9 @@ The kernel-internal interfaces, pulled from the source.
+ .. kernel-doc:: net/pon/pon_alarm.c
+    :doc: Alarms
+ 
++.. kernel-doc:: net/pon/pon_led.c
++   :doc: LED triggers
++
+ .. kernel-doc:: include/net/pon/ploam.h
+    :doc: The PLOAM vocabulary
+ 
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -17,6 +17,7 @@
+ #include <uapi/linux/pon.h>
+ 
+ struct flow_block_offload;
++struct led_trigger;
+ struct netlink_ext_ack;
+ struct pon_conduit;
+ struct pon_dev;
+@@ -663,6 +664,18 @@ struct pon_conduit_ops {
+ 			  struct pon_conduit_stats *stats);
+ };
+ 
++#define PON_LED_NAME_LEN	(IFNAMSIZ + 8)
++
++/**
++ * struct pon_led - one LED trigger of a PON device
++ * @trigger: the trigger, NULL when it is not registered
++ * @name: its name, the data interface and the function
++ */
++struct pon_led {
++	struct led_trigger *trigger;
++	char name[PON_LED_NAME_LEN];
++};
++
+ /**
+  * struct pon_dev - one PON MAC
+  * @main_netdev: the PON data interface
+@@ -697,6 +710,9 @@ struct pon_conduit_ops {
+  *	    with atomic bit operations so that a driver may report from any
+  *	    context
+  * @alarm_work: publishes @alarms once the instance's context is available
++ * @led_service: the LED trigger that is on in O5 while a GEM port can carry
++ *		 traffic
++ * @led_los: the LED trigger that is on while the lods alarm is raised
+  * @flow_flush_work: drops the offloaded flows after an activation edge or a
+  *		     released alloc-id. It is deferred for two reasons: both
+  *		     are reported from the middle of the PLOAM exchange that
+@@ -806,6 +822,8 @@ struct pon_dev {
+ 	spinlock_t work_lock;
+ 
+ 	struct pon_work alarm_work;
++	struct pon_led led_service;
++	struct pon_led led_los;
+ 	struct pon_work flow_flush_work;
+ 	u32 offload_block_portid;
+ 	u32 omci_portid;
+--- a/net/pon/Makefile
++++ b/net/pon/Makefile
+@@ -8,5 +8,6 @@ pon-y := pon_main.o pon_nl.o pon_omci.o pon_gem.o pon_conduit.o pon_tc.o \
+ pon-y += pon_pcs.o
+ pon-y += pon_offload.o
+ pon-y += pon_gpon_ploam_msg.o
++pon-y += pon_led.o
+ 
+ obj-$(CONFIG_PON_KUNIT_TEST) += tests/
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -111,6 +111,11 @@ void pon_nl_notify_gem_map(struct pon_dev *pdev, struct pon_gem_map *map,
+ 
+ void pon_alarm_init(struct pon_dev *pdev);
+ 
++void pon_leds_register(struct pon_dev *pdev);
++void pon_leds_unregister(struct pon_dev *pdev);
++void pon_led_service_set(struct pon_dev *pdev, bool up);
++void pon_led_los_update(struct pon_dev *pdev);
++
+ void pon_dev_carrier_update(struct pon_dev *pdev);
+ int pon_dev_omcc_ready(struct pon_dev *pdev, bool *ready);
+ int pon_dev_fec_refresh(struct pon_dev *pdev);
+--- a/net/pon/pon_alarm.c
++++ b/net/pon/pon_alarm.c
+@@ -22,7 +22,7 @@
+  */
+ 
+ /**
+- * pon_alarm_notify_work() - publish the alarm set
++ * pon_alarm_notify_work() - publish the alarm set and update the los LED
+  * @pdev:	PON device structure
+  * @work:	the instance's @alarm_work
+  *
+@@ -30,6 +30,7 @@
+  */
+ static void pon_alarm_notify_work(struct pon_dev *pdev, struct pon_work *work)
+ {
++	pon_led_los_update(pdev);
+ 	pon_nl_notify_alarm(pdev);
+ }
+ 
+--- /dev/null
++++ b/net/pon/pon_led.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/leds.h>
++#include <linux/lockdep.h>
++#include <linux/netdevice.h>
++#include <linux/sprintf.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++/**
++ * DOC: LED triggers
++ *
++ * Each PON device registers two LED triggers, named after its data interface
++ * at the time of pon_dev_create(). For pon0 they are:
++ *
++ * * pon0-service: on in O5 while at least one GEM port rides a T-CONT that has
++ *   a transmit channel. The GEM port of the OMCC does not count.
++ * * pon0-los: on while the lods alarm is raised.
++ *
++ * Both are simple triggers. An LED that is attached later takes the present
++ * state from the trigger.
++ */
++
++/**
++ * pon_led_register() - register one LED trigger of a PON device
++ * @pdev:	PON device structure
++ * @led:	the trigger
++ * @function:	the part of the name that follows the data interface
++ *
++ * The LED core warns when the registration fails. The device then works
++ * without the trigger.
++ */
++static void pon_led_register(struct pon_dev *pdev, struct pon_led *led,
++			     const char *function)
++{
++	snprintf(led->name, sizeof(led->name), "%s-%s",
++		 pdev->main_netdev->name, function);
++	led_trigger_register_simple(led->name, &led->trigger);
++}
++
++/**
++ * pon_leds_register() - register the LED triggers of a new PON device
++ * @pdev:	PON device structure
++ *
++ * Context: From pon_dev_create(), before the device is published. May sleep.
++ */
++void pon_leds_register(struct pon_dev *pdev)
++{
++	pon_led_register(pdev, &pdev->led_service, "service");
++	pon_led_register(pdev, &pdev->led_los, "los");
++}
++
++/**
++ * pon_leds_unregister() - unregister the LED triggers of a PON device
++ * @pdev:	PON device structure
++ *
++ * Turns the attached LEDs off.
++ *
++ * Context: Process context, once no work item and no conduit reaches the
++ * device any more. Called without @pdev->lock held.
++ */
++void pon_leds_unregister(struct pon_dev *pdev)
++{
++	led_trigger_unregister_simple(pdev->led_los.trigger);
++	pdev->led_los.trigger = NULL;
++	led_trigger_unregister_simple(pdev->led_service.trigger);
++	pdev->led_service.trigger = NULL;
++}
++
++/**
++ * pon_led_service_set() - set the state of the service trigger
++ * @pdev:	PON device structure
++ * @up:		true while a GEM port can carry traffic in O5
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_led_service_set(struct pon_dev *pdev, bool up)
++{
++	lockdep_assert_held(&pdev->lock);
++
++	led_trigger_event(pdev->led_service.trigger, up ? LED_FULL : LED_OFF);
++}
++
++/**
++ * pon_led_los_update() - set the state of the los trigger from the alarms
++ * @pdev:	PON device structure
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_led_los_update(struct pon_dev *pdev)
++{
++	bool lods = test_bit(PON_ALARM_LODS, &pdev->alarms);
++
++	lockdep_assert_held(&pdev->lock);
++
++	led_trigger_event(pdev->led_los.trigger, lods ? LED_FULL : LED_OFF);
++}
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -255,6 +255,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 	refcount_set(&pdev->refcnt, 1);
+ 
+ 	pon_omci_init(pdev);
++	pon_leds_register(pdev);
+ 
+ 	mutex_lock(&pon_devs_lock);
+ 	err = xa_alloc_cyclic(&pon_devs, &pdev->id, pdev, xa_limit_16b,
+@@ -281,6 +282,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 	return pdev;
+ 
+ err_free:
++	pon_leds_unregister(pdev);
+ 	mutex_destroy(&pdev->lock);
+ 	kfree(pdev);
+ 	return ERR_PTR(err);
+@@ -409,6 +411,8 @@ void pon_dev_unregister(struct pon_dev *pdev)
+ 
+ 	mutex_unlock(&pdev->lock);
+ 
++	pon_leds_unregister(pdev);
++
+ 	synchronize_net();
+ 	pdev->drv_priv = NULL;
+ }
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -174,6 +174,9 @@ static bool pon_dev_gem_bound(struct pon_dev *pdev)
+  * and needs none. The GEM and the gem-mapper network devices follow the
+  * data interface.
+  *
++ * The service LED trigger follows the same GEM ports, but in O5 only and
++ * without regard to the conduit.
++ *
+  * Called on every change that can alter the answer: an activation edge, a
+  * tcont-alloc event, a T-CONT or a GEM port that is set or deleted, a
+  * gem-mapper network device that is attached and a conduit that pairs,
+@@ -184,13 +187,16 @@ void pon_dev_carrier_update(struct pon_dev *pdev)
+ 	struct net_device *mapper;
+ 	struct pon_gem *gem;
+ 	unsigned long index;
++	bool bound;
+ 	bool up;
+ 
+ 	lockdep_assert_held(&pdev->lock);
+ 
+-	up = (pdev->ploam == PON_PLOAM_STATE_O5 ||
+-	      pdev->ploam == PON_PLOAM_STATE_O6) && pon_dev_gem_bound(pdev) &&
+-	     (pdev->caps->own_dma || pon_conduit_running(pdev));
++	bound = (pdev->ploam == PON_PLOAM_STATE_O5 ||
++		 pdev->ploam == PON_PLOAM_STATE_O6) && pon_dev_gem_bound(pdev);
++	pon_led_service_set(pdev, bound && pon_dev_is_operational(pdev));
++
++	up = bound && (pdev->caps->own_dma || pon_conduit_running(pdev));
+ 
+ 	pon_netdev_carrier_set(pdev->main_netdev, up);
+ 	list_for_each_entry(gem, &pdev->gems, list)
+--- a/net/pon/tests/.kunitconfig
++++ b/net/pon/tests/.kunitconfig
+@@ -2,3 +2,6 @@ CONFIG_KUNIT=y
+ CONFIG_NET=y
+ CONFIG_PON=y
+ CONFIG_PON_KUNIT_TEST=y
++CONFIG_NEW_LEDS=y
++CONFIG_LEDS_CLASS=y
++CONFIG_LEDS_TRIGGERS=y
+--- a/net/pon/tests/state.c
++++ b/net/pon/tests/state.c
+@@ -6,10 +6,12 @@
+ #include <linux/bitops.h>
+ #include <linux/ethtool.h>
+ #include <linux/iopoll.h>
++#include <linux/leds.h>
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/spinlock.h>
++#include <linux/sprintf.h>
+ #include <linux/string.h>
+ #include <linux/timer.h>
+ #include <linux/workqueue.h>
+@@ -718,6 +720,119 @@ static void pon_carrier_gpon_deactivate_test(struct kunit *test)
+ 	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(dev));
+ }
+ 
++/**
++ * t_leds_require() - skip a test without CONFIG_LEDS_TRIGGERS
++ * @test:	the test
++ */
++static void t_leds_require(struct kunit *test)
++{
++	if (!IS_ENABLED(CONFIG_LEDS_TRIGGERS))
++		kunit_skip(test, "needs CONFIG_LEDS_TRIGGERS");
++}
++
++/**
++ * t_led_on() - whether a LED trigger of a PON device is on
++ * @led:	the LED of the PON device
++ *
++ * Return: true when the brightness of the trigger is not LED_OFF.
++ */
++static bool t_led_on(const struct pon_led *led)
++{
++	return led_trigger_get_brightness(led->trigger) != LED_OFF;
++}
++
++static void pon_led_service_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_led *led = &ctx->pdev->led_service;
++
++	t_leds_require(test);
++	KUNIT_ASSERT_NOT_NULL(test, led->trigger);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++
++	pon_test_activate(ctx);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++
++	pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	KUNIT_EXPECT_TRUE(test, t_led_on(led));
++	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(ctx->netdev));
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O5);
++	KUNIT_EXPECT_TRUE(test, t_led_on(led));
++
++	pon_test_alloc_release(ctx, T_TCONT_ALLOC_ID);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++}
++
++static void pon_led_los_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_led *led = &ctx->pdev->led_los;
++
++	t_leds_require(test);
++	KUNIT_ASSERT_NOT_NULL(test, led->trigger);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_SUF, true);
++	t_flush(test, ctx->pdev);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_LODS, true);
++	t_flush(test, ctx->pdev);
++	KUNIT_EXPECT_TRUE(test, t_led_on(led));
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_LODS, false);
++	t_flush(test, ctx->pdev);
++	KUNIT_EXPECT_FALSE(test, t_led_on(led));
++}
++
++/**
++ * t_led_brightness_set() - a brightness_set op that does nothing
++ * @cdev:	the LED class device, unused
++ * @brightness:	the brightness, unused
++ */
++static void t_led_brightness_set(struct led_classdev *cdev,
++				 enum led_brightness brightness)
++{
++}
++
++static void pon_led_default_trigger_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	char name[PON_LED_NAME_LEN];
++	struct led_classdev *cdev;
++
++	t_leds_require(test);
++
++	snprintf(name, sizeof(name), "%s-los", ctx->netdev->name);
++	cdev = kunit_kzalloc(test, sizeof(*cdev), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, cdev);
++	cdev->name = "pon-test-los";
++	cdev->default_trigger = name;
++	cdev->brightness_set = t_led_brightness_set;
++
++	pon_dev_alarm_set(ctx->pdev, PON_ALARM_LODS, true);
++	t_flush(test, ctx->pdev);
++
++	KUNIT_ASSERT_EQ(test, led_classdev_register(NULL, cdev), 0);
++	KUNIT_EXPECT_EQ(test, cdev->brightness, LED_FULL);
++
++	pon_test_unregister(ctx);
++	KUNIT_EXPECT_EQ(test, cdev->brightness, LED_OFF);
++	KUNIT_EXPECT_NULL(test, ctx->pdev->led_los.trigger);
++	KUNIT_EXPECT_NULL(test, ctx->pdev->led_service.trigger);
++
++	led_classdev_unregister(cdev);
++}
++
+ static void pon_carrier_gem_netdev_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -1137,6 +1252,9 @@ static struct kunit_case pon_state_test_cases[] = {
+ 	KUNIT_CASE(pon_alarm_irq_test),
+ 	KUNIT_CASE(pon_lods_count_test),
+ 	KUNIT_CASE(pon_lods_popup_not_gpon_test),
++	KUNIT_CASE(pon_led_service_test),
++	KUNIT_CASE(pon_led_los_test),
++	KUNIT_CASE(pon_led_default_trigger_test),
+ 	KUNIT_CASE(pon_carrier_gem_netdev_test),
+ 	KUNIT_CASE(pon_carrier_mapper_netdev_test),
+ 	KUNIT_CASE(pon_carrier_no_tcont_test),

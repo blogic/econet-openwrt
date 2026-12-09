@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Tue, 29 Sep 2026 10:29:00 +0200
+Subject: [PATCH] net: pon: build the PON subsystem
+
+Add CONFIG_PON (a tristate) and the Makefile of the core. Hook net/pon
+into net/Kconfig and net/Makefile.
+
+The build comes after the code. Nothing before this commit is compiled,
+so the series bisects.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/Kconfig      |  1 +
+ net/Makefile     |  1 +
+ net/pon/Kconfig  | 17 +++++++++++++++++
+ net/pon/Makefile |  7 +++++++
+ 4 files changed, 26 insertions(+)
+ create mode 100644 net/pon/Kconfig
+ create mode 100644 net/pon/Makefile
+
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -83,6 +83,7 @@ menu "Networking options"
+ 
+ source "net/packet/Kconfig"
+ source "net/psp/Kconfig"
++source "net/pon/Kconfig"
+ source "net/unix/Kconfig"
+ source "net/tls/Kconfig"
+ source "net/xfrm/Kconfig"
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_TLS)		+= tls/
+ obj-$(CONFIG_XFRM)		+= xfrm/
+ obj-$(CONFIG_UNIX)		+= unix/
+ obj-$(CONFIG_INET_PSP)		+= psp/
++obj-$(CONFIG_PON)		+= pon/
+ obj-y				+= ipv6/
+ obj-$(CONFIG_PACKET)		+= packet/
+ obj-$(CONFIG_NET_KEY)		+= key/
+--- /dev/null
++++ b/net/pon/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# PON subsystem configuration
++#
++config PON
++	tristate "Passive Optical Network (PON) device support"
++	help
++	  Enable kernel support for the ONU side of an ITU-T passive optical
++	  network, XGS-PON today: the netlink configuration family (which
++	  also carries the OMCI management channel to a userspace OMCI
++	  stack), the per GEM port network devices and the 802.1p mapper
++	  network devices.
++
++	  To compile this as a module, choose M here: the module will be
++	  called pon.
++
++	  If unsure, say N.
+--- /dev/null
++++ b/net/pon/Makefile
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_PON) += pon.o
++
++pon-y := pon_main.o pon_nl.o pon_omci.o pon_gem.o pon_conduit.o \
++	 pon_work.o pon_state.o pon_ploam_msg.o pon_mapper.o \
++	 pon_link.o pon-nl-gen.o

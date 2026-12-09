@@ -1,0 +1,1232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Sep 2026 15:47:34 +0200
+Subject: [PATCH] net: pon: resolve where an offloaded flow leaves the ONU
+
+A flow leaving the ONU picks its GEM port from the 802.1p mapper it
+leaves through, the same table a frame goes through. A forwarding
+engine that binds the flow needs the same answer before it ever sees a
+frame, so the core answers it: given the priority of the outer VLAN tag
+the flow leaves with, which GEM port, which T-CONT channel and which
+queue. A flow that leaves untagged carries no P-bit, because its skb
+priority is not part of the flow. It has a GEM port only when every
+P-bit of its mapper maps to the same one.
+
+pon_netdev_info_get() answers -ENETDOWN outside O5, the operation state
+of ITU-T G.9807.1 Table C.12.1 and of G.984.3 clause 10.2.2. The
+transmit channels stay open in O6 while the transmitter is off, so an
+engine that binds a flow there would fill the channel. The carrier
+cannot serve as the test, because it stays up in O6.
+
+A flow block of a PON network device is the conduit's block, because
+the frames leave through the conduit's rings and the engine belongs to
+the conduit's driver. The GEM interfaces take a flowtable block for the
+same reason and refuse a clsact one, whose filters are the software
+path a bound flow is meant to skip.
+
+Nothing the engine holds about a GEM port outlives the GEM port, so the
+core tells it when one goes, when the rules that select one change, when
+a T-CONT moves to another alloc-id, when a GEM port that refuses offload
+appears, when an alloc-id is released and when the link returns with its
+T-CONTs bound anew. The flush after an activation edge or a released
+alloc-id is deferred, because both are reported from the middle of the
+PLOAM exchange. A gem-mapper device that goes takes its rules with it,
+so its deletion flushes the flows too.
+
+A mapper rule concerns one GEM port, so its flush names that GEM port
+and the upstream flows of the others stay. A tcont-set that keeps the
+alloc-id drops no flow, because a bound flow depends on its T-CONT
+through the transmit channel only.
+
+A GEM port gains a transmit queue (selected by the OMCI priority queue
+it points at) and a flag that refuses offload for a service whose frames
+are rewritten by rules the kernel does not hold. A flow that arrives on
+a mapper stays in software when a rule of that mapper reaches a GEM
+port with the flag.
+
+pon.rst describes the two functions for the driver of the engine: how it
+closes the gap between pon_netdev_info_get() and the insert of the flow
+with a generation, what the core does with an error of a callback and
+the order of pon_pcs_lock and the other locks.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  26 +++
+ Documentation/networking/pon.rst     |  47 +++++
+ include/net/pon/functions.h          |  27 +++
+ include/net/pon/types.h              |  72 ++++++++
+ include/uapi/linux/pon.h             |   2 +
+ net/pon/Makefile                     |   1 +
+ net/pon/pon-nl-gen.c                 |   6 +-
+ net/pon/pon.h                        |  25 +++
+ net/pon/pon_conduit.c                | 141 +++++++++++++-
+ net/pon/pon_gem.c                    |  33 ++++
+ net/pon/pon_main.c                   |   1 +
+ net/pon/pon_mapper.c                 |  79 +++++++-
+ net/pon/pon_nl.c                     |  20 +-
+ net/pon/pon_offload.c                | 266 +++++++++++++++++++++++++++
+ net/pon/pon_state.c                  |   8 +
+ net/pon/pon_tc.c                     |  11 ++
+ 16 files changed, 753 insertions(+), 12 deletions(-)
+ create mode 100644 net/pon/pon_offload.c
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -349,6 +349,28 @@ attribute-sets:
+           (bcast-key-set).
+         type: u32
+         enum: gem-key-ring
++      -
++        name: queue
++        doc: |
++          Transmit queue of the GEM port within its T-CONT, which the OMCI
++          priority queue the GEM port points at selects. It is the queue a
++          frame of this GEM port is scheduled on, so a forwarding engine that
++          sends the frames without the host puts them on the same one.
++          Absent means queue 0.
++        type: u32
++        checks:
++          max: 7
++      -
++        name: no-offload
++        doc: |
++          The frames of this GEM port are rewritten or dropped on their way
++          out by rules the kernel does not hold, so no flow of this GEM port
++          may be offloaded to a forwarding engine. Set it for a GEM port
++          whose service needs a tagging or filtering operation that the
++          802.1p mappers of this family do not describe.
++        type: u32
++        checks:
++          max: 1
+   -
+     name: gem-map
+     attributes:
+@@ -930,6 +952,8 @@ operations:
+             - dir
+             - tcont-index
+             - key-ring
++            - queue
++            - no-offload
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+       dump:
+@@ -952,6 +976,8 @@ operations:
+             - dir
+             - tcont-index
+             - key-ring
++            - queue
++            - no-offload
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -179,6 +179,27 @@ rtnl, which another task can hold for a long time. The activation state
+ machine must not wait with it. It takes the instance lock, so it cannot
+ overtake the event that asked for it.
+ 
++The pairing of a PON PCS with an instance has a lock of its own,
++``pon_pcs_lock``. The core takes it before the instance lock and never together
++with rtnl or ``pon_devs_lock``.
++
++The callbacks of ``struct pon_dev_ops`` that return ``int`` return 0 or a
++negative errno, unless their description says otherwise:
++
++- When a callback that a netlink request calls refuses, the request fails with
++  its errno. The core then does not store what this callback refused, so the
++  driver keeps what it had too. Settings that an earlier callback of the same
++  request took stay: a ``dev-set`` whose ``enable`` fails keeps the identity.
++- The core also calls ``tcont_set`` and ``gem_add`` with the stored
++  configuration to restore a T-CONT and its GEM ports after a refused
++  ``tcont-set``. It only logs an error of these calls. The core and the driver
++  then hold different bindings until the next request that sets them.
++- ``pon_dev_unregister()`` stops the link through ``enable`` and ignores the
++  errno.
++- An error of ``gem_stats`` ends the whole ``gem-stats-get`` dump. A driver
++  returns 0 for a GEM port that has not counted anything yet.
++- The channel that ``tcont_channel`` returns is less than ``PON_TX_CHANNELS``.
++
+ A driver arms its activation timers as ``pon_delayed_work``, so their handlers
+ run in the same context. ``pon_work_cancel()`` and
+ ``pon_delayed_work_cancel()`` must be called with the instance lock held,
+@@ -282,6 +303,29 @@ its MTU. The MAC driver calls ``pon_conduit_mtu_set()`` from the
+ ``ndo_change_mtu`` of the data interface. A change that the conduit's driver
+ refuses is refused.
+ 
++The driver of the forwarding engine asks ``pon_netdev_offload_blocked()`` for
++the device a flow arrives on and ``pon_netdev_info_get()`` for the one it
++leaves by. Both answers can be out of date as soon as the functions return,
++because a GEM port, a mapper rule or a channel can change before the driver
++binds the flow. The driver closes this gap with a generation:
++
++- ``flow_flush`` advances the generation in each call, also when it finds no
++  flow. It does this under the lock that protects the flow table of the
++  engine.
++- The driver reads the generation before it calls the two functions.
++- When it inserts the flow, it compares the generation under the lock of the
++  flow table. If the generation changed, it refuses the flow.
++
++The core calls ``flow_flush`` when an answer of these two functions can have
++changed for a bound flow or when a mapper rule changes the network device that
++a GEM port delivers to. A ``tcont-set`` that changes nothing drops no flow. A
++flow that arrives from the PON names no GEM port, so the driver drops it in
++each call, also in one for a single GEM port.
++
++The two functions take the instance lock and may sleep. The core calls
++``flow_flush`` with that lock held, so the driver does not call them with the
++lock of the flow table held.
++
+ Upstream scheduling
+ ===================
+ 
+@@ -561,5 +605,8 @@ The kernel-internal interfaces, pulled from the source.
+ .. kernel-doc:: net/pon/pon_pcs.c
+    :export:
+ 
++.. kernel-doc:: net/pon/pon_offload.c
++   :export:
++
+ .. kernel-doc:: net/pon/pon_ploam_msg.c
+    :export:
+--- a/include/net/pon/functions.h
++++ b/include/net/pon/functions.h
+@@ -83,6 +83,9 @@ int pon_conduit_mtu_set(struct pon_dev *pdev, const struct net_device *dev,
+ 			unsigned int mtu);
+ int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
+ 		     void *type_data);
++int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
++			struct pon_netdev_info *info);
++bool pon_netdev_offload_blocked(struct net_device *dev);
+ 
+ /**
+  * netdev_uses_pon() - whether a network device belongs to a PON MAC
+@@ -123,6 +126,30 @@ static inline bool netdev_uses_pon(const struct net_device *dev)
+ 	return false;
+ }
+ 
++static inline int pon_netdev_info_get(struct net_device *dev,
++				      const struct pon_flow_key *key,
++				      struct pon_netdev_info *info)
++{
++	return -ENODEV;
++}
++
++static inline bool pon_netdev_offload_blocked(struct net_device *dev)
++{
++	return false;
++}
++
+ #endif /* CONFIG_PON */
+ 
++/**
++ * pon_netdev_info_put() - release what pon_netdev_info_get() filled in
++ * @info: the answer, which no longer holds a reference afterwards
++ *
++ * Drops the reference on @info->conduit and clears it.
++ */
++static inline void pon_netdev_info_put(struct pon_netdev_info *info)
++{
++	netdev_put(info->conduit, &info->tracker);
++	info->conduit = NULL;
++}
++
+ #endif /* __NET_PON_FUNCTIONS_H */
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -16,6 +16,7 @@
+ #include <net/pon/ploam.h>
+ #include <uapi/linux/pon.h>
+ 
++struct flow_block_offload;
+ struct netlink_ext_ack;
+ struct pon_conduit;
+ struct pon_dev;
+@@ -25,6 +26,9 @@ struct pon_work;
+ #define PON_ALARM_COUNT		(PON_ALARM_LODS + 1)
+ #define PON_TX_CHANNELS		(U8_MAX + 1)
+ 
++/* Every GEM port, where one GEM port id is asked for. 65535 is never one. */
++#define PON_GEM_ANY		0xffff
++
+ typedef void (*pon_work_func_t)(struct pon_dev *pdev, struct pon_work *work);
+ 
+ /**
+@@ -109,8 +113,14 @@ struct pon_tcont_cfg {
+  *	@tcont_valid is false
+  * @key_ring: encryption key ring, enum pon_gem_key_ring (ITU-T G.988
+  *	clause 9.2.3), never broadcast
++ * @queue: transmit queue within the T-CONT, which the OMCI priority queue the
++ *	GEM port points at selects. A forwarding engine sending these frames
++ *	without the host uses the same one
+  * @tcont_valid: @tcont_index carries a value. A downstream broadcast GEM
+  *	carries none
++ * @no_offload: the frames of this GEM port are rewritten or dropped on their
++ *	way out by rules the kernel does not hold, so no flow of this GEM port
++ *	may be offloaded
+  */
+ struct pon_gem_cfg {
+ 	u16 id;
+@@ -118,7 +128,9 @@ struct pon_gem_cfg {
+ 	u16 tcont_index;
+ 	u16 alloc_id;
+ 	enum pon_gem_key_ring key_ring;
++	u8 queue;
+ 	bool tcont_valid;
++	bool no_offload;
+ };
+ 
+ #define PON_MAP_PBITS	8
+@@ -147,6 +159,40 @@ struct pon_map_table {
+ 	u16 gem[PON_MAP_PBITS];
+ };
+ 
++/**
++ * struct pon_flow_key - what the 802.1p mapper selects a flow by
++ * @pbit: the priority of the outer VLAN tag the flow leaves with, valid
++ *	  when @pbit_valid
++ * @pbit_valid: @pbit carries a value. A flow that leaves untagged carries
++ *		none
++ *
++ * Read from a flow rule rather than from a frame.
++ */
++struct pon_flow_key {
++	u8 pbit;
++	bool pbit_valid;
++};
++
++/**
++ * struct pon_netdev_info - where the frames of a PON network device go
++ * @conduit: the Ethernet device whose rings carry them, referenced until
++ *	     pon_netdev_info_put()
++ * @tracker: the reference held on @conduit
++ * @gem_id: the GEM port id they ride
++ * @channel: the conduit transmit channel that GEM port's T-CONT is bound to
++ * @queue: the transmit queue within that channel
++ *
++ * The values the transmit path stamps into a descriptor, answered for a whole
++ * flow rather than for one frame.
++ */
++struct pon_netdev_info {
++	struct net_device *conduit;
++	netdevice_tracker tracker;
++	u16 gem_id;
++	u8 channel;
++	u8 queue;
++};
++
+ /**
+  * struct pon_gem_stats - counters for one GEM port
+  * @rx_frames: GEM frames received
+@@ -442,12 +488,32 @@ enum pon_rx_result {
+  *	      MAC driver named through its tcont_channel callback. The driver
+  *	      refuses a configuration that would lower the priority of the
+  *	      OMCI. Called with rtnl and the instance lock held.
++ * @flow_setup: offload one flow of a PON network device, optional. @type
++ *	        and @type_data are what a flow block callback is given. The
++ *	        core binds the block and calls this for each flow, with the
++ *	        conduit the instance has then, so nothing of the conduit's
++ *	        driver stays in a block when the conduit goes. Without it no
++ *	        flow of a PON interface is offloaded.
+  */
+ struct pon_conduit_ops {
+ 	int (*xmit)(struct net_device *conduit, struct sk_buff *skb,
+ 		    const struct pon_tx_info *info);
+ 	int (*setup_tc)(struct net_device *conduit, unsigned int channel,
+ 			enum tc_setup_type type, void *type_data);
++	int (*flow_setup)(struct net_device *conduit, enum tc_setup_type type,
++			  void *type_data);
++
++	/**
++	 * @flow_flush: drop the offloaded flows of one GEM port, or of every
++	 *		GEM port when @gem is PON_GEM_ANY, optional. A GEM port
++	 *		that goes, a mapper rule that changes and a link
++	 *		that returns with its T-CONTs bound to other channels
++	 *		all leave bound flows naming something the ONU no
++	 *		longer means. Called with the instance lock held, so it
++	 *		must not take a lock that its driver holds around a call
++	 *		of pon_netdev_info_get(), which takes the instance lock.
++	 */
++	void (*flow_flush)(struct net_device *conduit, u16 gem);
+ };
+ 
+ /**
+@@ -480,6 +546,11 @@ struct pon_conduit_ops {
+  *	    with atomic bit operations so that a driver may report from any
+  *	    context
+  * @alarm_work: publishes @alarms once the instance's context is available
++ * @flow_flush_work: drops the offloaded flows after an activation edge or a
++ *		     released alloc-id. It is deferred for two reasons: both
++ *		     are reported from the middle of the PLOAM exchange that
++ *		     caused them. The conduit's engine may take a while to
++ *		     answer
+  * @omci_portid: netlink port id of the socket that owns the OMCI channel, 0
+  *		 when none does, changed with cmpxchg, because a socket that
+  *		 closes gives it up without the lock
+@@ -576,6 +647,7 @@ struct pon_dev {
+ 	spinlock_t work_lock;
+ 
+ 	struct pon_work alarm_work;
++	struct pon_work flow_flush_work;
+ 	u32 omci_portid;
+ 	struct sk_buff_head omci_rxq;
+ 	struct pon_work omci_rx_work;
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -177,6 +177,8 @@ enum {
+ 	PON_A_GEM_DIR,
+ 	PON_A_GEM_TCONT_INDEX,
+ 	PON_A_GEM_KEY_RING,
++	PON_A_GEM_QUEUE,
++	PON_A_GEM_NO_OFFLOAD,
+ 
+ 	__PON_A_GEM_MAX,
+ 	PON_A_GEM_MAX = (__PON_A_GEM_MAX - 1)
+--- a/net/pon/Makefile
++++ b/net/pon/Makefile
+@@ -6,5 +6,6 @@ pon-y := pon_main.o pon_nl.o pon_omci.o pon_gem.o pon_conduit.o pon_tc.o \
+ 	 pon_work.o pon_state.o pon_alarm.o pon_ploam_msg.o pon_mapper.o \
+ 	 pon_link.o pon-nl-gen.o
+ pon-y += pon_pcs.o
++pon-y += pon_offload.o
+ 
+ obj-$(CONFIG_PON_KUNIT_TEST) += tests/
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -91,12 +91,14 @@ static const struct nla_policy pon_gem_get_dump_nl_policy[PON_A_GEM_DEV_ID + 1]
+ };
+ 
+ /* PON_CMD_GEM_NEW - do */
+-static const struct nla_policy pon_gem_new_nl_policy[PON_A_GEM_KEY_RING + 1] = {
++static const struct nla_policy pon_gem_new_nl_policy[PON_A_GEM_NO_OFFLOAD + 1] = {
+ 	[PON_A_GEM_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[PON_A_GEM_ID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_id_range),
+ 	[PON_A_GEM_DIR] = NLA_POLICY_RANGE(NLA_U32, 1, 3),
+ 	[PON_A_GEM_TCONT_INDEX] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_tcont_index_range),
+ 	[PON_A_GEM_KEY_RING] = NLA_POLICY_MAX(NLA_U32, 3),
++	[PON_A_GEM_QUEUE] = NLA_POLICY_MAX(NLA_U32, 7),
++	[PON_A_GEM_NO_OFFLOAD] = NLA_POLICY_MAX(NLA_U32, 1),
+ };
+ 
+ /* PON_CMD_GEM_DEL - do */
+@@ -263,7 +265,7 @@ static const struct genl_split_ops pon_nl_ops[] = {
+ 		.doit		= pon_nl_gem_new_doit,
+ 		.post_doit	= pon_device_unlock,
+ 		.policy		= pon_gem_new_nl_policy,
+-		.maxattr	= PON_A_GEM_KEY_RING,
++		.maxattr	= PON_A_GEM_NO_OFFLOAD,
+ 		.flags		= GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
+ 	},
+ 	{
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -186,9 +186,17 @@ void pon_conduit_sync(struct pon_dev *pdev);
+ bool pon_conduit_running(struct pon_dev *pdev);
+ int pon_conduit_notifier_register(void);
+ void pon_conduit_notifier_unregister(void);
++struct net_device *pon_conduit_hold(struct pon_dev *pdev,
++				    const struct pon_conduit_ops **ops,
++				    netdevice_tracker *tracker);
+ int pon_conduit_setup_tc(struct pon_dev *pdev, unsigned int channel,
+ 			 enum tc_setup_type type, void *type_data,
+ 			 bool *paired);
++int pon_flow_block_setup(struct pon_dev *pdev,
++			 struct flow_block_offload *offload);
++void pon_conduit_flow_flush(struct pon_dev *pdev, u16 gem);
++void pon_offload_init(struct pon_dev *pdev);
++void pon_offload_flush_sched(struct pon_dev *pdev);
+ 
+ void pon_tc_rebind(struct pon_dev *pdev);
+ void pon_tc_alloc_bound(struct pon_dev *pdev, u32 alloc_id);
+@@ -236,11 +244,15 @@ int pon_mapper_link_register(void);
+ void pon_mapper_link_unregister(void);
+ void pon_mapper_netdevs_unregister(struct pon_dev *pdev);
+ struct pon_map_table *pon_map_table_get(struct pon_dev *pdev, int ifindex);
++struct pon_map_table *pon_map_table_of(struct pon_dev *pdev,
++				       const struct net_device *dev);
+ int pon_map_gem_claim(struct pon_dev *pdev, const struct pon_gem_map_cfg *cfg,
+ 		      struct netlink_ext_ack *extack);
+ void pon_map_gem_release(struct pon_dev *pdev, u16 gem_id);
+ u16 pon_map_table_gem(const struct pon_map_table *table,
+ 		      const struct sk_buff *skb);
++int pon_map_table_flow_gem(const struct pon_map_table *table,
++			   const struct pon_flow_key *key, u16 *gem_id);
+ 
+ /**
+  * pon_dev_get() - take a reference to a PON device
+@@ -289,6 +301,19 @@ static inline bool pon_dev_is_registered(struct pon_dev *pdev)
+ 	return pdev->ops && !pdev->going_away;
+ }
+ 
++/**
++ * pon_dev_is_operational() - test that a PON device is in O5
++ * @pdev:	PON device structure
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true while the activation state is O5, false otherwise.
++ */
++static inline bool pon_dev_is_operational(struct pon_dev *pdev)
++{
++	lockdep_assert_held(&pdev->lock);
++	return pdev->ploam == PON_PLOAM_STATE_O5;
++}
++
+ /**
+  * pon_dev_has_fec() - test that a PON device reports FEC counters
+  * @pdev:	PON device structure, registered
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -8,6 +8,7 @@
+ #include <linux/property.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
++#include <net/flow_offload.h>
+ #include <net/pon.h>
+ 
+ #include "pon.h"
+@@ -24,6 +25,8 @@ struct pon_conduit {
+ /* guarded by pon_devs_lock */
+ static LIST_HEAD(pon_conduits);
+ 
++static LIST_HEAD(pon_flow_block_cb_list);
++
+ /**
+  * pon_conduit_find() - look up the conduit of a network device
+  * @netdev:	the Ethernet device a driver registered as a conduit
+@@ -116,9 +119,9 @@ static void pon_conduit_unpair(struct pon_conduit *entry)
+  * Return: the conduit's Ethernet device with a reference held, or NULL when
+  * no driver has claimed the instance.
+  */
+-static struct net_device *pon_conduit_hold(struct pon_dev *pdev,
+-					   const struct pon_conduit_ops **ops,
+-					   netdevice_tracker *tracker)
++struct net_device *pon_conduit_hold(struct pon_dev *pdev,
++				    const struct pon_conduit_ops **ops,
++				    netdevice_tracker *tracker)
+ {
+ 	struct net_device *conduit = NULL;
+ 	struct pon_conduit *entry;
+@@ -523,6 +526,138 @@ int pon_conduit_setup_tc(struct pon_dev *pdev, unsigned int channel,
+ 	return err;
+ }
+ 
++/**
++ * pon_flow_block_cb() - hand one flow of a PON interface to the conduit
++ * @type:	what the flow block is setting up
++ * @type_data:	the flow's offload parameters
++ * @cb_priv:	the PON device structure the block was bound for
++ *
++ * The flow block callback of the core. It looks up the conduit the instance
++ * has now and calls the flow_setup callback of the conduit's driver.
++ *
++ * Return: 0, -ENETDOWN without a conduit, -EOPNOTSUPP when the conduit's
++ * driver offloads no flow, or what the conduit's driver answered.
++ */
++static int pon_flow_block_cb(enum tc_setup_type type, void *type_data,
++			     void *cb_priv)
++{
++	const struct pon_conduit_ops *ops;
++	struct pon_dev *pdev = cb_priv;
++	struct net_device *conduit;
++	netdevice_tracker tracker;
++	int err;
++
++	conduit = pon_conduit_hold(pdev, &ops, &tracker);
++	if (!conduit)
++		return -ENETDOWN;
++
++	err = ops->flow_setup ? ops->flow_setup(conduit, type, type_data) :
++				-EOPNOTSUPP;
++	netdev_put(conduit, &tracker);
++
++	return err;
++}
++
++/**
++ * pon_flow_block_release() - release a flow block callback of the core
++ * @cb_priv:	the PON device structure the block was bound for
++ *
++ * Drops the reference on the instance that pon_flow_block_setup() took
++ * when it bound the block.
++ */
++static void pon_flow_block_release(void *cb_priv)
++{
++	pon_dev_put(cb_priv);
++}
++
++/**
++ * pon_flow_block_setup() - bind or unbind a flow block of a PON interface
++ * @pdev:	PON device structure
++ * @offload:	the block and the command
++ *
++ * The frames of every PON interface leave through the conduit, so the
++ * engine that offloads their flows is the conduit's. The block holds a
++ * callback of the core, never one of the conduit's driver. The callback
++ * hands each flow to the conduit the instance has at that moment. A conduit
++ * can go while a flow table is bound, so nothing of its driver may stay
++ * behind in the block.
++ *
++ * Return: 0, -EOPNOTSUPP for a binder other than clsact ingress, -ENOENT
++ * for an unbind of a block that was not bound, or a negative errno.
++ */
++int pon_flow_block_setup(struct pon_dev *pdev,
++			 struct flow_block_offload *offload)
++{
++	struct flow_block_cb *block_cb;
++
++	if (offload->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	offload->driver_block_list = &pon_flow_block_cb_list;
++
++	switch (offload->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(offload->block,
++						pon_flow_block_cb, pdev);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++
++		block_cb = flow_block_cb_alloc(pon_flow_block_cb, pdev, pdev,
++					       pon_flow_block_release);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++
++		pon_dev_get(pdev);
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, offload);
++		list_add_tail(&block_cb->driver_list, &pon_flow_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(offload->block,
++						pon_flow_block_cb, pdev);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, offload);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/**
++ * pon_conduit_flow_flush() - drop the offloaded flows of a GEM port
++ * @pdev:	PON device structure
++ * @gem:	the GEM port id, or PON_GEM_ANY for every GEM port
++ *
++ * Nothing the conduit's engine holds about a GEM port outlives the GEM port
++ * itself, so the core tells it when one goes, when the rules that select one
++ * change, when a GEM port that refuses offload appears, when an alloc-id is
++ * released and when the link returns with its T-CONTs bound anew.
++ *
++ * Context: Called with @pdev->lock held.
++ */
++void pon_conduit_flow_flush(struct pon_dev *pdev, u16 gem)
++{
++	const struct pon_conduit_ops *ops;
++	struct net_device *conduit;
++	netdevice_tracker tracker;
++
++	conduit = pon_conduit_hold(pdev, &ops, &tracker);
++	if (!conduit)
++		return;
++
++	if (ops->flow_flush)
++		ops->flow_flush(conduit, gem);
++
++	netdev_put(conduit, &tracker);
++}
++
+ /**
+  * pon_conduit_mtu_largest() - the MTU the conduit needs
+  * @pdev:	PON device structure
+--- a/net/pon/pon_gem.c
++++ b/net/pon/pon_gem.c
+@@ -41,11 +41,42 @@ static netdev_tx_t pon_gem_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	return pon_link_xmit(dev, priv->gem_id, skb);
+ }
+ 
++/**
++ * pon_gem_setup_tc() - offload tc configuration of a GEM interface
++ * @dev:	the GEM network device
++ * @type:	what tc is setting up
++ * @type_data:	the offload parameters
++ *
++ * Implements ndo_setup_tc. A GEM interface offloads no qdisc of its own: its
++ * frames ride the T-CONT whose scheduler the data interface's queues carry.
++ * A flowtable block is the conduit's business and the conduit answers for
++ * every PON interface. A clsact block is not: the filters on a PON interface
++ * are the software path that a bound flow is meant to skip. The conduit's
++ * driver would also read them as its own port's.
++ *
++ * Return: what pon_flow_block_setup() returns for a flowtable block, or
++ * -EOPNOTSUPP for anything else and before the interface is attached.
++ */
++static int pon_gem_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			    void *type_data)
++{
++	struct pon_gem_priv *priv = netdev_priv(dev);
++
++	if (type != TC_SETUP_FT)
++		return -EOPNOTSUPP;
++
++	if (!priv->link.pdev)
++		return -EOPNOTSUPP;
++
++	return pon_flow_block_setup(priv->link.pdev, type_data);
++}
++
+ static const struct net_device_ops pon_gem_netdev_ops = {
+ 	.ndo_start_xmit		= pon_gem_xmit,
+ 	.ndo_change_mtu		= pon_link_change_mtu,
+ 	.ndo_set_mac_address	= eth_mac_addr,
+ 	.ndo_validate_addr	= eth_validate_addr,
++	.ndo_setup_tc		= pon_gem_setup_tc,
+ 	.ndo_get_iflink		= pon_link_get_iflink,
+ };
+ 
+@@ -82,6 +113,8 @@ EXPORT_SYMBOL_IF_KUNIT(pon_gem_netdev_id);
+ static void pon_gem_dev_setup(struct net_device *dev)
+ {
+ 	pon_link_dev_setup(dev, &pon_gem_netdev_ops);
++	dev->hw_features |= NETIF_F_HW_TC;
++	dev->features |= NETIF_F_HW_TC;
+ }
+ 
+ /**
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -249,6 +249,7 @@ struct pon_dev *pon_dev_create(struct net_device *netdev,
+ 	pon_alarm_init(pdev);
+ 	pon_fec_init(pdev);
+ 	pon_pcs_init(pdev);
++	pon_offload_init(pdev);
+ 	refcount_set(&pdev->refcnt, 1);
+ 
+ 	pon_omci_init(pdev);
+--- a/net/pon/pon_mapper.c
++++ b/net/pon/pon_mapper.c
+@@ -56,6 +56,42 @@ u16 pon_map_table_gem(const struct pon_map_table *table,
+ }
+ EXPORT_SYMBOL_IF_KUNIT(pon_map_table_gem);
+ 
++/**
++ * pon_map_table_flow_gem() - the GEM port an 802.1p mapper sends a flow on
++ * @table:	the mapper
++ * @key:	the flow
++ * @gem_id:	filled in with the GEM port id on success
++ *
++ * A flow that leaves untagged carries no P-bit, because its skb priority
++ * is not part of the flow. It has a GEM port only when every P-bit of the
++ * mapper maps to the same one.
++ *
++ * Context: Called with the instance lock held.
++ * Return: 0, or -ENOENT when the mapper gives the flow no single GEM port.
++ */
++int pon_map_table_flow_gem(const struct pon_map_table *table,
++			   const struct pon_flow_key *key, u16 *gem_id)
++{
++	unsigned int pbit;
++	u16 gem;
++
++	if (key->pbit_valid) {
++		gem = table->gem[key->pbit % PON_MAP_PBITS];
++	} else {
++		gem = table->gem[0];
++		for (pbit = 1; pbit < PON_MAP_PBITS; pbit++)
++			if (table->gem[pbit] != gem)
++				return -ENOENT;
++	}
++
++	if (!gem)
++		return -ENOENT;
++
++	*gem_id = gem;
++
++	return 0;
++}
++
+ /**
+  * pon_dev_map_gem() - the GEM port the data interface sends a frame on
+  * @pdev:	PON device structure
+@@ -200,6 +236,35 @@ struct pon_map_table *pon_map_table_get(struct pon_dev *pdev, int ifindex)
+ }
+ EXPORT_SYMBOL_IF_KUNIT(pon_map_table_get);
+ 
++/**
++ * pon_map_table_of() - the 802.1p mapper of a PON network device
++ * @pdev:	PON device structure
++ * @dev:	a network device
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: the mapper, or NULL when @dev is neither the data interface nor a
++ * gem-mapper network device of @pdev.
++ */
++struct pon_map_table *pon_map_table_of(struct pon_dev *pdev,
++				       const struct net_device *dev)
++{
++	struct pon_mapper_priv *priv;
++
++	lockdep_assert_held(&pdev->lock);
++
++	if (dev == pdev->main_netdev)
++		return &pdev->map;
++
++	if (dev->netdev_ops != &pon_mapper_netdev_ops)
++		return NULL;
++
++	priv = netdev_priv(dev);
++	if (priv->link.pdev != pdev)
++		return NULL;
++
++	return &priv->table;
++}
++
+ /**
+  * pon_mapper_dev_setup() - initialize a new gem-mapper network device
+  * @dev:	the gem-mapper network device
+@@ -297,10 +362,12 @@ static int pon_mapper_newlink(struct net_device *dev,
+  * @pdev:	PON device structure
+  * @dev:	the gem-mapper network device
+  *
+- * Drops the rules of the mapper. Stops the rule lookups from finding
+- * @dev. Does nothing for an interface that is detached already. A device
+- * that leaves sends no notification per rule: its dev-del-ntf implies
+- * them.
++ * The pon_link_detach_t of the "gem-mapper" rtnl_link_ops. Drops the rules
++ * of the mapper with the offloaded flows that followed them, with a
++ * notification per rule. Stops the rule lookups from finding @dev. Does
++ * nothing for an interface that is detached already. Once
++ * pon_dev_unregister() has begun no rule is notified: the dev-del-ntf of the
++ * device implies them.
+  *
+  * Context: Called with rtnl and @pdev->lock held.
+  */
+@@ -325,8 +392,10 @@ static void pon_mapper_link_detach(struct pon_dev *pdev, struct net_device *dev)
+ 		kfree(map);
+ 		dropped = true;
+ 	}
+-	if (dropped)
++	if (dropped) {
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 		pon_nl_obj_gen_inc();
++	}
+ 
+ 	rcu_assign_pointer(dev->pon_dev, NULL);
+ 	xa_erase(&pdev->mapper_netdevs, dev->ifindex);
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -1093,6 +1093,9 @@ int pon_nl_tcont_set_doit(struct sk_buff *skb, struct genl_info *info)
+ 			goto err_restore_tcont;
+ 	}
+ 
++	if (changed)
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++
+ 	tcont->cfg = cfg;
+ 	if (is_new) {
+ 		list_add_tail(&tcont->list, &pdev->tconts);
+@@ -1267,6 +1270,7 @@ int pon_nl_tcont_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 	if (err)
+ 		return err;
+ 
++	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 	pon_nl_notify_tcont(pdev, tcont, PON_CMD_TCONT_DEL_NTF);
+ 
+ 	pon_tc_tcont_release(pdev, tcont);
+@@ -1309,7 +1313,9 @@ static bool pon_gem_cfg_same(const struct pon_gem_cfg *existing,
+ 	       existing->tcont_valid == requested->tcont_valid &&
+ 	       existing->tcont_index == requested->tcont_index &&
+ 	       existing->alloc_id == requested->alloc_id &&
+-	       existing->key_ring == requested->key_ring;
++	       existing->key_ring == requested->key_ring &&
++	       existing->queue == requested->queue &&
++	       existing->no_offload == requested->no_offload;
+ }
+ 
+ /**
+@@ -1367,6 +1373,9 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 				    "broadcast keys are not supported");
+ 		return -EOPNOTSUPP;
+ 	}
++	cfg.queue = nla_get_u32_default(info->attrs[PON_A_GEM_QUEUE], 0);
++	cfg.no_offload = nla_get_u32_default(info->attrs[PON_A_GEM_NO_OFFLOAD],
++					     0);
+ 
+ 	if (cfg.tcont_valid) {
+ 		struct pon_tcont *tcont;
+@@ -1408,6 +1417,8 @@ int pon_nl_gem_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 
+ 	gem->cfg = cfg;
+ 	list_add_tail(&gem->list, &pdev->gems);
++	if (cfg.no_offload)
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 	pon_nl_obj_gen_inc();
+ 	pon_dev_carrier_update(pdev);
+ 	pon_nl_notify_gem(pdev, gem, PON_CMD_GEM_ADD_NTF);
+@@ -1457,6 +1468,7 @@ int pon_nl_gem_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 	if (err)
+ 		return err;
+ 
++	pon_conduit_flow_flush(pdev, gem_id);
+ 	pon_nl_notify_gem(pdev, gem, PON_CMD_GEM_DEL_NTF);
+ 
+ 	list_del(&gem->list);
+@@ -1492,7 +1504,9 @@ pon_nl_gem_fill(struct pon_dev *pdev, struct pon_gem *gem,
+ 	if (nla_put_u32(rsp, PON_A_GEM_DEV_ID, pdev->id) ||
+ 	    nla_put_u32(rsp, PON_A_GEM_ID, cfg->id) ||
+ 	    nla_put_u32(rsp, PON_A_GEM_DIR, cfg->dir) ||
+-	    nla_put_u32(rsp, PON_A_GEM_KEY_RING, cfg->key_ring))
++	    nla_put_u32(rsp, PON_A_GEM_KEY_RING, cfg->key_ring) ||
++	    nla_put_u32(rsp, PON_A_GEM_QUEUE, cfg->queue) ||
++	    nla_put_u32(rsp, PON_A_GEM_NO_OFFLOAD, cfg->no_offload))
+ 		goto err_cancel_msg;
+ 
+ 	if (cfg->tcont_valid &&
+@@ -1671,6 +1685,7 @@ int pon_nl_gem_map_new_doit(struct sk_buff *skb, struct genl_info *info)
+ 
+ 	map->cfg = cfg;
+ 	WRITE_ONCE(table->gem[cfg.pbit], cfg.gem_id);
++	pon_conduit_flow_flush(pdev, cfg.gem_id);
+ 
+ 	list_add_tail(&map->list, &pdev->gem_maps);
+ 	pon_nl_obj_gen_inc();
+@@ -1712,6 +1727,7 @@ int pon_nl_gem_map_del_doit(struct sk_buff *skb, struct genl_info *info)
+ 	}
+ 
+ 	WRITE_ONCE(table->gem[cfg.pbit], 0);
++	pon_conduit_flow_flush(pdev, cfg.gem_id);
+ 	pon_nl_notify_gem_map(pdev, map, PON_CMD_GEM_MAP_DEL_NTF);
+ 	list_del(&map->list);
+ 	pon_map_gem_release(pdev, map->cfg.gem_id);
+--- /dev/null
++++ b/net/pon/pon_offload.c
+@@ -0,0 +1,266 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++
++#include <linux/netdevice.h>
++#include <linux/rcupdate.h>
++#include <net/pon.h>
++
++#include "pon.h"
++
++/**
++ * pon_offload_flush_work() - drop the offloaded flows of every GEM port
++ * @pdev:	PON device structure
++ * @work:	the work item, @pdev->flow_flush_work
++ *
++ * Context: Runs in the instance's context, with @pdev->lock held.
++ */
++static void pon_offload_flush_work(struct pon_dev *pdev, struct pon_work *work)
++{
++	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++}
++
++/**
++ * pon_offload_init() - set up the offload state of a new instance
++ * @pdev:	PON device structure
++ */
++void pon_offload_init(struct pon_dev *pdev)
++{
++	pon_work_init(&pdev->flow_flush_work, pon_offload_flush_work);
++}
++
++/**
++ * pon_offload_flush_sched() - drop the offloaded flows after a PLOAM report
++ * @pdev:	PON device structure
++ *
++ * An activation edge or a released alloc-id is reported from the middle of
++ * the PLOAM exchange that caused it. The acknowledgment the OLT waits for
++ * goes out after the report returns. Nothing that walks the conduit's tables
++ * belongs there, so the flush runs in the instance's context afterwards.
++ */
++void pon_offload_flush_sched(struct pon_dev *pdev)
++{
++	pon_work_queue(pdev, &pdev->flow_flush_work);
++}
++
++/**
++ * pon_offload_dev_lock() - find and lock the instance of a PON network device
++ * @dev:	a network device
++ *
++ * On success the caller holds a reference on the instance and its lock and
++ * releases both with pon_offload_dev_unlock().
++ *
++ * Context: Takes the instance lock. Sleeps.
++ * Return: the registered instance @dev belongs to, or NULL when @dev is not
++ * a PON network device or its instance is not registered.
++ */
++static struct pon_dev *pon_offload_dev_lock(struct net_device *dev)
++{
++	struct pon_dev *pdev;
++
++	rcu_read_lock();
++	pdev = rcu_dereference(dev->pon_dev);
++	if (pdev && !pon_dev_tryget(pdev))
++		pdev = NULL;
++	rcu_read_unlock();
++
++	if (!pdev)
++		return NULL;
++
++	mutex_lock(&pdev->lock);
++	if (pon_dev_is_registered(pdev))
++		return pdev;
++
++	mutex_unlock(&pdev->lock);
++	pon_dev_put(pdev);
++
++	return NULL;
++}
++
++/**
++ * pon_offload_dev_unlock() - release what pon_offload_dev_lock() took
++ * @pdev:	PON device structure
++ *
++ * Context: Called with @pdev->lock held.
++ */
++static void pon_offload_dev_unlock(struct pon_dev *pdev)
++{
++	mutex_unlock(&pdev->lock);
++	pon_dev_put(pdev);
++}
++
++/**
++ * pon_offload_gem_id() - the GEM port a flow leaving a PON device rides
++ * @pdev:	PON device structure
++ * @dev:	a PON network device of @pdev
++ * @key:	the flow as the 802.1p mapper selects it, or NULL
++ * @gem_id:	filled in with the GEM port id on success
++ *
++ * A GEM network device names its GEM port. The data interface and a
++ * gem-mapper network device do not: their mapper picks the GEM port of each
++ * frame, so it picks the GEM port of a flow leaving them too.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, -ENODEV when @dev is no PON link of @pdev, -EOPNOTSUPP when
++ * there is no @key, or -ENOENT when the mapper gives the flow no GEM port.
++ */
++static int pon_offload_gem_id(struct pon_dev *pdev, struct net_device *dev,
++			      const struct pon_flow_key *key, u16 *gem_id)
++{
++	const struct pon_map_table *table;
++
++	if (!pon_gem_netdev_id(dev, gem_id))
++		return 0;
++
++	table = pon_map_table_of(pdev, dev);
++	if (!table)
++		return -ENODEV;
++
++	if (!key)
++		return -EOPNOTSUPP;
++
++	return pon_map_table_flow_gem(table, key, gem_id);
++}
++
++/**
++ * pon_netdev_info_get() - where an offloaded flow leaving a PON device goes
++ * @dev:	a PON network device: the data interface, a GEM interface or a
++ *		gem-mapper interface
++ * @key:	the flow as the 802.1p mapper selects it, needed only for a
++ *		mapper, where nothing else names the GEM port
++ * @info:	filled in on success and released with pon_netdev_info_put()
++ *
++ * A forwarding engine that binds a flow to hardware needs what the transmit
++ * path would have put in the descriptor: the conduit that carries the frames,
++ * the GEM port they ride and the transmit channel of its T-CONT. Answering
++ * from the same mapper the transmit path uses is what keeps an accelerated
++ * flow on the GEM port its own frames take.
++ *
++ * Return: 0, -ENODEV when @dev is not a PON network device, -EOPNOTSUPP
++ * without a key for a mapper or when the GEM port refuses to be offloaded,
++ * -ENOENT when no rule takes it or the GEM port is gone, -ENOLINK while that
++ * GEM port has no transmit channel, or -ENETDOWN outside O5 or without a
++ * conduit.
++ */
++int pon_netdev_info_get(struct net_device *dev, const struct pon_flow_key *key,
++			struct pon_netdev_info *info)
++{
++	struct net_device *conduit;
++	struct pon_dev *pdev;
++	struct pon_gem *gem;
++	u16 gem_id;
++	int ret;
++
++	pdev = pon_offload_dev_lock(dev);
++	if (!pdev)
++		return -ENODEV;
++
++	ret = pon_offload_gem_id(pdev, dev, key, &gem_id);
++	if (ret)
++		goto out;
++
++	if (!pon_dev_is_operational(pdev)) {
++		ret = -ENETDOWN;
++		goto out;
++	}
++
++	gem = pon_gem_find(pdev, gem_id);
++	if (!gem) {
++		ret = -ENOENT;
++		goto out;
++	}
++
++	if (gem->cfg.no_offload) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	ret = pon_gem_channel(pdev, gem);
++	if (ret < 0)
++		goto out;
++
++	info->channel = ret;
++	info->queue = gem->cfg.queue;
++	info->gem_id = gem_id;
++	ret = 0;
++
++	conduit = pon_conduit_hold(pdev, NULL, &info->tracker);
++	info->conduit = conduit;
++	if (!conduit)
++		ret = -ENETDOWN;
++
++out:
++	pon_offload_dev_unlock(pdev);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(pon_netdev_info_get);
++
++/**
++ * pon_offload_map_blocked() - whether a mapper reaches a blocked port
++ * @pdev:	PON device structure
++ * @ifindex:	the gem-mapper network device, 0 for the data interface
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: true when a rule of the mapper names a GEM port that refuses to be
++ * offloaded.
++ */
++static bool pon_offload_map_blocked(struct pon_dev *pdev, u32 ifindex)
++{
++	struct pon_gem_map *map;
++	struct pon_gem *gem;
++
++	list_for_each_entry(map, &pdev->gem_maps, list) {
++		if (map->cfg.ifindex != ifindex)
++			continue;
++		gem = pon_gem_find(pdev, map->cfg.gem_id);
++		if (gem && gem->cfg.no_offload)
++			return true;
++	}
++
++	return false;
++}
++
++/**
++ * pon_netdev_offload_blocked() - whether a device's flows must stay in software
++ * @dev: a PON network device: the data interface, a GEM interface or a
++ *	 gem-mapper interface
++ *
++ * A GEM port whose frames the software path rewrites or drops may not be
++ * accelerated, because a forwarding engine sees neither the rewrite nor the
++ * drop. A GEM network device names one port, so the answer is that port's.
++ *
++ * A mapper carries several ports. A flow rule does not record which one a
++ * frame arrived on, so the answer covers every port the rules of its mapper
++ * reach and only those. A port that no rule names is reached through its
++ * own network device. It is that device's answer rather than this one's.
++ *
++ * Ask this of the device a flow arrives on. For the device it leaves by,
++ * pon_netdev_info_get() answers for one port.
++ *
++ * Return: true when a forwarding engine must not take flows of @dev.
++ */
++bool pon_netdev_offload_blocked(struct net_device *dev)
++{
++	bool blocked = false;
++	struct pon_dev *pdev;
++	struct pon_gem *gem;
++	u32 ifindex;
++	u16 gem_id;
++
++	pdev = pon_offload_dev_lock(dev);
++	if (!pdev)
++		return false;
++
++	if (!pon_gem_netdev_id(dev, &gem_id)) {
++		gem = pon_gem_find(pdev, gem_id);
++		blocked = gem && gem->cfg.no_offload;
++	} else if (pon_map_table_of(pdev, dev)) {
++		ifindex = dev == pdev->main_netdev ? 0 : dev->ifindex;
++		blocked = pon_offload_map_blocked(pdev, ifindex);
++	}
++
++	pon_offload_dev_unlock(pdev);
++
++	return blocked;
++}
++EXPORT_SYMBOL_GPL(pon_netdev_offload_blocked);
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -259,6 +259,8 @@ int pon_dev_state_report(struct pon_dev *pdev, enum pon_ploam_state state)
+ 	if (pon_state_drops_alloc_ids(state))
+ 		pon_tc_session_ended(pdev);
+ 
++	pon_offload_flush_sched(pdev);
++
+ 	pon_dev_carrier_update(pdev);
+ 	pon_nl_notify_ploam(pdev);
+ 
+@@ -281,6 +283,11 @@ EXPORT_SYMBOL_GPL(pon_dev_state_report);
+  * tcont-dealloc event means the driver released the channel: the carrier
+  * may fall and the scheduler waits for the next tcont-alloc. An event that
+  * arrives once pon_dev_unregister() has begun is dropped.
++ *
++ * A tcont-dealloc event also drops the offloaded flows, in the instance's
++ * context afterwards, because the released channel may carry another
++ * alloc-id next. A tcont-alloc event drops none: no flow was offloaded onto
++ * an alloc-id without a channel.
+  */
+ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
+ {
+@@ -293,6 +300,7 @@ void pon_dev_event(struct pon_dev *pdev, const struct pon_event *ev)
+ 		pon_dev_carrier_update(pdev);
+ 		pon_tc_alloc_bound(pdev, ev->alloc_id);
+ 	} else if (ev->type == PON_EVENT_TYPE_TCONT_DEALLOC) {
++		pon_offload_flush_sched(pdev);
+ 		pon_dev_carrier_update(pdev);
+ 		pon_tc_alloc_unbound(pdev, ev->alloc_id);
+ 	}
+--- a/net/pon/pon_tc.c
++++ b/net/pon/pon_tc.c
+@@ -301,6 +301,14 @@ static int pon_tc_ets(struct pon_dev *pdev, struct tc_ets_qopt_offload *opt)
+  * The qdisc layer calls ndo_setup_tc for an ETS qdisc only when the device
+  * advertises NETIF_F_HW_TC, so the driver sets it on the data interface.
+  *
++ * A flowtable block goes to the conduit instead, because the flows it
++ * offloads leave through the conduit's rings. The instance lock is not held
++ * for that: the conduit's driver takes its own locks and this path runs the
++ * other way round from the qdisc one. A clsact block stays here, because the
++ * filters on the data interface are the software path that a bound flow is
++ * meant to skip. The conduit's driver would also read them as its own
++ * port's.
++ *
+  * Return: 0, -EOPNOTSUPP for a qdisc or a position that is not offloaded,
+  * -ENOENT when no T-CONT has that index, or the driver's errno.
+  */
+@@ -309,6 +317,9 @@ int pon_dev_setup_tc(struct pon_dev *pdev, enum tc_setup_type type,
+ {
+ 	int err;
+ 
++	if (type == TC_SETUP_FT)
++		return pon_flow_block_setup(pdev, type_data);
++
+ 	if (type != TC_SETUP_QDISC_ETS)
+ 		return -EOPNOTSUPP;
+ 

@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 18:03:08 +0100
+Subject: [PATCH] dt-bindings: leds: add the triggers of a PON device
+
+The PON core registers two LED triggers for each PON device. For pon0
+they are pon0-service (a service that the OLT provisioned) and pon0-los
+(a loss of signal). Allow both names in linux,default-trigger.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/devicetree/bindings/leds/common.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/Documentation/devicetree/bindings/leds/common.yaml
++++ b/Documentation/devicetree/bindings/leds/common.yaml
+@@ -136,6 +136,8 @@ properties:
+       - pattern: "^mmc[0-9]+$"
+         # LED is triggered by WLAN activity
+       - pattern: "^phy[0-9]+tx$"
++        # LED indicates a provisioned service or a loss of signal of a PON
++      - pattern: "^pon[0-9]+-(service|los)$"
+ 
+   led-pattern:
+     description: |
