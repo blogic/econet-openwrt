@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[ -f /etc/config/omci ] || exit 0
+[ -n "$(uci -q get omci.onu.optics_hwmon)" ] && exit 0
+
+. /lib/functions.sh
+. /lib/functions/econet.sh
+
+case "$(board_name)" in
+chinamobile,gs3101)
+	equipment_id="$(get_pon_equipment_id_gs3101)"
+	[ -n "$equipment_id" ] && \
+		uci -q set omci.onu.equipment_id="$equipment_id"
+	uci -q batch <<-EOT
+		set omci.lan1='uni'
+		set omci.lan1.device='lan1'
+	EOT
+	;;
+esac
+
+case "$(board_name)" in
+chinamobile,gs3101|\
+smartfiber,xp8421-b)
+	uci -q batch <<-EOT
+		set omci.onu.optics_hwmon='en7571'
+		commit omci
+	EOT
+	;;
+esac
+
+exit 0

@@ -1,0 +1,17 @@
+. /lib/functions/system.sh
+. /lib/functions/uci-defaults.sh
+. /lib/functions/econet.sh
+
+board_config_update
+board=$(board_name)
+
+case "$board" in
+chinamobile,gs3101)
+	pon_serial="$(get_pon_serial_gs3101)"
+	[ -n "$pon_serial" ] && ucidef_set_pon_serial "$pon_serial"
+	;;
+esac
+
+board_config_flush
+
+exit 0

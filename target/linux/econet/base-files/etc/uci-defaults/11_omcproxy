@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+[ -f /etc/config/omcproxy ] || exit 0
+
+i=0
+while [ -n "$(uci -q get omcproxy.@proxy[$i])" ]; do
+	uci -q set omcproxy.@proxy[$i].scope='organization'
+	i=$((i + 1))
+done
+uci commit omcproxy
+exit 0

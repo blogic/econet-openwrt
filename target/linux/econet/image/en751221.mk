@@ -1,5 +1,9 @@
 TRX_ENDIAN := be
 
+EN751221_PON_PACKAGES := -kmod-econet-eth kmod-en751221-eth \
+	kmod-en751221-gpon kmod-pon-phy-en751221 kmod-pon-optics-en7571 \
+	omcid omcproxy pon-tool
+
 define Device/chinamobile_gs3101
   DEVICE_VENDOR := ChinaMobile
   DEVICE_MODEL := GS3101
@@ -11,7 +15,7 @@ define Device/chinamobile_gs3101
   IMAGES := tclinux.trx sysupgrade.bin
   IMAGE/tclinux.trx := append-kernel | pad-to $$$$(KERNEL_SIZE) | append-ubi
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603
+  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 $(EN751221_PON_PACKAGES)
 endef
 TARGET_DEVICES += chinamobile_gs3101
 
@@ -60,7 +64,8 @@ define Device/smartfiber_xp8421-b
   DEVICE_DTS := en751221_smartfiber_xp8421-b
   IMAGES := tclinux.trx
   IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
-  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt76x2
+  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt76x2 \
+	$(EN751221_PON_PACKAGES)
 endef
 TARGET_DEVICES += smartfiber_xp8421-b
 

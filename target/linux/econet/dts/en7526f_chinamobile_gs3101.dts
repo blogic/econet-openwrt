@@ -27,7 +27,7 @@
 		key-reset {
 			label = "reset";
 			linux,code = <KEY_RESTART>;
-			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			gpios = <&pinctrl 0 GPIO_ACTIVE_LOW>;
 		};
 	};
 
@@ -45,21 +45,23 @@
 			/* Written "电源" (Power supply) */
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_POWER;
-			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
 		};
 
 		led_registered_green: led-1 {
 			/* Written "注册" (Registered) */
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WAN;
-			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+			gpios = <&pinctrl 2 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-service";
 		};
 
 		led_signal_red: led-2 {
 			/* Written "光信号" (Optical signal) */
 			color = <LED_COLOR_ID_RED>;
 			function = "signal";
-			gpios = <&gpio0 31 GPIO_ACTIVE_LOW>;
+			gpios = <&pinctrl 31 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-los";
 		};
 	};
 
@@ -94,6 +96,18 @@
 			label = "bootloader";
 			reg = <0x0 0x40000>;
 			read-only;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				macaddr_bootloader_ff48: macaddr@ff48 {
+					compatible = "mac-base";
+					reg = <0xff48 0x6>;
+					#nvmem-cell-cells = <1>;
+				};
+			};
 		};
 
 		partition@40000 {
@@ -149,6 +163,10 @@
 				#address-cells = <1>;
 				#size-cells = <1>;
 
+				calibration_reserve_c0447: calibration@c0447 {
+					reg = <0xc0447 0xa0>;
+				};
+
 				eeprom_reserve_140000: eeprom@140000 {
 					/* MT7592 */
 					reg = <0x140000 0x200>;
@@ -160,12 +178,15 @@
 
 &gmac0 {
 	status = "okay";
-	/*
-	 * MAC address used in factory OS is found in an XML-like file
-	 * in a tar.gz which is written to partition romfile.
-	 * This address does not match the address on the device label
-	 * and can only be extracted by a script.
-	 */
+	nvmem-cells = <&macaddr_bootloader_ff48 1>;
+	nvmem-cell-names = "mac-address";
+};
+
+&gmac1 {
+	pon-handle = <&xpon>;
+	nvmem-cells = <&macaddr_bootloader_ff48 0>;
+	nvmem-cell-names = "mac-address";
+	status = "okay";
 };
 
 &fsw_port1 {
@@ -185,6 +206,42 @@
 	label = "lan4";
 };
 
+&xpon {
+	nvmem-cells = <&macaddr_bootloader_ff48 0>;
+	nvmem-cell-names = "mac-address";
+	status = "okay";
+};
+
+&gpio0 {
+	status = "disabled";
+};
+
+&gpio1 {
+	status = "disabled";
+};
+
+&pio {
+	status = "okay";
+};
+
+&xpon_phy {
+	tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
+	econet,optics = <&optics>;
+	status = "okay";
+};
+
+&i2c0 {
+	pinctrl-0 = <&i2c_pins>, <&pon_tx_disable_pins>;
+	status = "okay";
+
+	optics: optics@70 {
+		compatible = "econet,en7571";
+		reg = <0x70>;
+		nvmem-cells = <&calibration_reserve_c0447>;
+		nvmem-cell-names = "calibration";
+	};
+};
+
 /*
  * There is an MT7592 (MT7603 compatible) chip on this board, but on a large
  * fraction of devices it is apparently defective and attempting to start it
@@ -199,8 +256,8 @@
 	wifi@0,0 {
 		compatible = "mediatek,mt76";
 		reg = <0x0000 0 0 0 0>;
-		nvmem-cells = <&eeprom_reserve_140000>;
-		nvmem-cell-names = "eeprom";
+		nvmem-cells = <&eeprom_reserve_140000>, <&macaddr_bootloader_ff48 2>;
+		nvmem-cell-names = "eeprom", "mac-address";
 	};
 };
 */
