@@ -545,6 +545,21 @@ generate_gpioswitch() {
 	json_select ..
 }
 
+generate_pon() {
+	local serial
+
+	[ -s /etc/config/omci ] || return 0
+	json_is_a pon object || return 0
+	[ -z "$(uci -q get omci.onu.serial)" ] || return 0
+
+	json_select pon
+		json_get_vars serial
+	json_select ..
+
+	[ -n "$serial" ] || return 0
+	uci -q set omci.onu.serial="$serial"
+}
+
 json_init
 json_load "$(cat ${CFG})"
 
@@ -584,4 +599,6 @@ if [ ! -s /etc/config/system ]; then
 	json_get_keys keys led
 	for key in $keys; do generate_led $key; done
 fi
+
+generate_pon
 uci commit

@@ -782,6 +782,14 @@ ucidef_set_ntpserver() {
 	json_select ..
 }
 
+ucidef_set_pon_serial() {
+	local serial="$1"
+
+	json_select_object pon
+		json_add_string serial "$serial"
+	json_select ..
+}
+
 ucidef_set_poe() {
 	json_select_object poe
 		json_add_string "budget" "$1"
