@@ -1,0 +1,68 @@
+From: John Crispin <john@phrozen.org>
+Subject: [PATCH] clk: en7523: serialize the reset register updates
+
+en7523_reset_update() reads a reset register, changes one bit and writes
+the register back without a lock. Up to 32 reset lines share a register,
+and the reset core does not serialize the calls for different lines. When
+two drivers change their lines at the same time, one update can be lost,
+and a block stays in reset or never enters it.
+
+On the EN751221 the register at 0x834 holds the lines of the xPON MAC, the
+frame engine, its QDMA blocks and the switch. The xPON MAC driver pulses
+its line at run time.
+
+Protect the update with a spinlock. Save the interrupt state, because the
+reset API does not forbid a call from atomic context.
+
+en7523_pci_prepare() writes the same register from the clock side and
+sleeps between its writes. This change does not cover it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ drivers/clk/clk-en7523.c |    6 ++++++
+ 1 file changed, 6 insertions(+)
+
+--- a/drivers/clk/clk-en7523.c
++++ b/drivers/clk/clk-en7523.c
+@@ -9,6 +9,7 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/reset-controller.h>
++#include <linux/spinlock.h>
+ #include <dt-bindings/clock/en7523-clk.h>
+ #include <dt-bindings/reset/airoha,en7523-reset.h>
+ #include <dt-bindings/reset/airoha,en7581-reset.h>
+@@ -110,6 +111,7 @@ struct en_rst_data {
+ 	const u16 *bank_ofs;
+ 	const u16 *idx_map;
+ 	void __iomem *base;
++	spinlock_t lock;
+ 	struct reset_controller_dev rcdev;
+ };
+ 
+@@ -755,14 +757,17 @@ static int en7523_reset_update(struct re
+ {
+ 	struct en_rst_data *rst_data = container_of(rcdev, struct en_rst_data, rcdev);
+ 	void __iomem *addr = rst_data->base + rst_data->bank_ofs[id / RST_NR_PER_BANK];
++	unsigned long flags;
+ 	u32 val;
+ 
++	spin_lock_irqsave(&rst_data->lock, flags);
+ 	val = readl(addr);
+ 	if (assert)
+ 		val |= BIT(id % RST_NR_PER_BANK);
+ 	else
+ 		val &= ~BIT(id % RST_NR_PER_BANK);
+ 	writel(val, addr);
++	spin_unlock_irqrestore(&rst_data->lock, flags);
+ 
+ 	return 0;
+ }
+@@ -831,6 +836,7 @@ static int en7581_reset_register(struct
+ 	rst_data->bank_ofs = rst_reg_ofs;
+ 	rst_data->idx_map = rst_map;
+ 	rst_data->base = base;
++	spin_lock_init(&rst_data->lock);
+ 
+ 	rst_data->rcdev.nr_resets = nr_resets;
+ 	rst_data->rcdev.of_xlate = en7523_reset_xlate;
