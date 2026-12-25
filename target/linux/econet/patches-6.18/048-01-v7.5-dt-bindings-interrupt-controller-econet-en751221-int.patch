@@ -1,0 +1,40 @@
+From 42bcaea75439759c812443e1d1c1f8e41ea228c8 Mon Sep 17 00:00:00 2001
+From: Akshat Singh <automobilehacks@gmail.com>
+Date: Sun, 15 Nov 2026 19:26:01 +0000
+Subject: [PATCH] dt-bindings: interrupt-controller: econet,en751221-intc:
+ Allow up to 6 parent interrupts
+
+The controller is not connected to its parent through a single
+interrupt line: it presents the number of the pending interrupt plus
+one, in binary, on the CPU interrupt lines IP2-IP7. A CPU in VEIC mode
+takes that number as the vector, but without VEIC each line is a
+separate interrupt, and the controller has to be chained to all the
+lines that can carry it.
+
+Allow listing up to six parent interrupts, one per line.
+
+Signed-off-by: Akshat Singh <automobilehacks@gmail.com>
+Signed-off-by: Thomas Gleixner <tglx@kernel.org>
+Link: https://patch.msgid.link/20261115-en751221-intc-all-lines-v1-1-dc03a40f47f0@gmail.com
+---
+ .../interrupt-controller/econet,en751221-intc.yaml       | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+--- a/Documentation/devicetree/bindings/interrupt-controller/econet,en751221-intc.yaml
++++ b/Documentation/devicetree/bindings/interrupt-controller/econet,en751221-intc.yaml
+@@ -34,8 +34,13 @@ properties:
+   interrupt-controller: true
+ 
+   interrupts:
+-    maxItems: 1
+-    description: Interrupt line connecting this controller to its parent.
++    minItems: 1
++    maxItems: 6
++    description:
++      CPU interrupt lines connecting this controller to its parent. The
++      controller presents the number of the pending interrupt plus one, in
++      binary, on the CPU interrupt lines IP2-IP7, so it can be connected to
++      up to six of them.
+ 
+   econet,shadow-interrupts:
+     $ref: /schemas/types.yaml#/definitions/uint32-matrix
