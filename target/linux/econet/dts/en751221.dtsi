@@ -232,6 +232,8 @@
 			fsw_phy4: ethernet-phy@12 {
 				compatible = "ethernet-phy-ieee802.3-c22";
 				reg = <12>;
+				eee-broken-100tx;
+				eee-broken-1000t;
 				status = "disabled";
 			};
 		};
