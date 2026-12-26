@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:00:00 +0100
+Subject: [PATCH] netfilter: flowtable: drop the flows of a PPPoE or VLAN
+ device that goes down
+
+The input device of a tuple is the real device below the VLAN and PPPoE
+devices of the path. nf_flow_table_do_cleanup() compares only that device,
+so the flows of a VLAN or ppp device stay when that device goes down.
+
+The software path tears such a flow down at the next packet, but only if
+the device is gone from the system. An engine that holds the flow sends on
+with the session ID or the VLAN ID that ended, and the flow does not expire
+while the sender goes on. For IPv4 with masquerading the conntrack entry
+dies with the device and takes the flow along. Without NAT nothing does.
+
+A direct xmit tuple names the topmost VLAN or PPPoE device of the path.
+Compare that one too. This changes two cases:
+
+- A VLAN or PPPoE device goes down: its flows are torn down, also if the
+  real device below stays up.
+- The driver behind an indirect flow block of a VLAN or PPPoE device goes
+  away: nf_flow_table_indr_cleanup() uses the same function, so the flows
+  of that device are torn down in the flow table of the block.
+
+A flow without a VLAN or PPPoE device names the real device in both places,
+so nothing changes for it. A bridge above the real device is not named in
+the tuple, so its flows stay as before.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -769,6 +769,16 @@ int nf_flow_table_init(struct nf_flowtab
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_init);
+ 
++static bool nf_flow_tuple_uses_dev(const struct flow_offload_tuple *tuple,
++				   const struct net_device *dev)
++{
++	if (tuple->iifidx == dev->ifindex)
++		return true;
++
++	return tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
++	       tuple->out.ifidx == dev->ifindex;
++}
++
+ static void nf_flow_table_do_cleanup(struct nf_flowtable *flow_table,
+ 				     struct flow_offload *flow, void *data)
+ {
+@@ -780,8 +790,8 @@ static void nf_flow_table_do_cleanup(str
+ 	}
+ 
+ 	if (net_eq(nf_ct_net(flow->ct), dev_net(dev)) &&
+-	    (flow->tuplehash[0].tuple.iifidx == dev->ifindex ||
+-	     flow->tuplehash[1].tuple.iifidx == dev->ifindex))
++	    (nf_flow_tuple_uses_dev(&flow->tuplehash[0].tuple, dev) ||
++	     nf_flow_tuple_uses_dev(&flow->tuplehash[1].tuple, dev)))
+ 		flow_offload_teardown(flow);
+ }
+ 
