@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 10:30:00 +0100
+Subject: [PATCH] netfilter: flowtable: handle an 802.1ad tag in the rule of a
+ flow
+
+The rule of a flow handles a VLAN tag only if its protocol is 802.1Q.
+
+For a flow that comes in with an 802.1ad tag, nf_flow_rule_match() sets no
+VLAN key, and the first loop over encap[] in nf_flow_rule_route_common()
+emits no pop. A driver cannot tell the flow from an untagged one.
+
+For a flow that leaves with an 802.1ad tag, the second loop calls
+flow_action_entry_next() and then fills the action in a switch on
+encap[i].proto. The switch has cases for ETH_P_PPP_SES and ETH_P_8021Q
+only, so the entry stays zeroed. FLOW_ACTION_ACCEPT is 0: the rule carries
+an accept action in place of FLOW_ACTION_VLAN_PUSH, and nothing adds the
+tag. mlx5 has a parser for the accept action and can take such a rule. The
+mediatek and airoha drivers refuse the action.
+
+Fill the VLAN key and emit the pop and the push for both protocols, so
+that the match and the actions agree. The key and the push name the
+protocol already. mediatek and airoha refuse a push of any protocol but
+802.1Q.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -142,7 +142,7 @@ static int nf_flow_rule_match(struct nf_
+ 	mask->meta.ingress_ifindex = 0xffffffff;
+ 
+ 	if (tuple->encap_num > 0 && !(tuple->in_vlan_ingress & BIT(0)) &&
+-	    tuple->encap[0].proto == htons(ETH_P_8021Q)) {
++	    eth_type_vlan(tuple->encap[0].proto)) {
+ 		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_VLAN, vlan);
+ 		nf_flow_rule_vlan_match(&key->vlan, &mask->vlan,
+ 					tuple->encap[0].id,
+@@ -152,7 +152,7 @@ static int nf_flow_rule_match(struct nf_
+ 	}
+ 
+ 	if (tuple->encap_num > 1 && !(tuple->in_vlan_ingress & BIT(1)) &&
+-	    tuple->encap[1].proto == htons(ETH_P_8021Q)) {
++	    eth_type_vlan(tuple->encap[1].proto)) {
+ 		if (vlan_encap) {
+ 			NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CVLAN,
+ 					  cvlan);
+@@ -743,7 +743,7 @@ nf_flow_rule_route_common(struct net *ne
+ 		if (tuple->in_vlan_ingress & BIT(i))
+ 			continue;
+ 
+-		if (tuple->encap[i].proto == htons(ETH_P_8021Q)) {
++		if (eth_type_vlan(tuple->encap[i].proto)) {
+ 			entry = flow_action_entry_next(flow_rule);
+ 			if (!entry)
+ 				return -1;
+@@ -769,6 +769,7 @@ nf_flow_rule_route_common(struct net *ne
+ 			entry->pppoe.sid = other_tuple->encap[i].id;
+ 			break;
+ 		case htons(ETH_P_8021Q):
++		case htons(ETH_P_8021AD):
+ 			entry->id = FLOW_ACTION_VLAN_PUSH;
+ 			entry->vlan.vid = other_tuple->encap[i].id;
+ 			entry->vlan.proto = other_tuple->encap[i].proto;
