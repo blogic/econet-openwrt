@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:56:19 +0100
+Subject: [PATCH] dt-bindings: net: dsa: mediatek,mt7530: add
+ econet,en751221-switch
+
+The EcoNet EN751221 SoC has an MT7530 switch on the die. The switch
+registers are memory mapped, and the CPU port connects to the SoC
+without pins, as in the MT7988, EN7581 and AN7583 switches.
+
+Add the compatible for the switch.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ .../devicetree/bindings/net/dsa/mediatek,mt7530.yaml         | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+--- a/Documentation/devicetree/bindings/net/dsa/mediatek,mt7530.yaml
++++ b/Documentation/devicetree/bindings/net/dsa/mediatek,mt7530.yaml
+@@ -100,6 +100,10 @@ properties:
+           Built-in switch of the Airoha AN7583 SoC
+         const: airoha,an7583-switch
+ 
++      - description:
++          Built-in switch of the EcoNet EN751221 SoC
++        const: econet,en751221-switch
++
+   reg:
+     maxItems: 1
+ 
+@@ -318,6 +322,7 @@ allOf:
+             - mediatek,mt7988-switch
+             - airoha,en7581-switch
+             - airoha,an7583-switch
++            - econet,en751221-switch
+     then:
+       $ref: "#/$defs/builtin-dsa-port"
+       properties:

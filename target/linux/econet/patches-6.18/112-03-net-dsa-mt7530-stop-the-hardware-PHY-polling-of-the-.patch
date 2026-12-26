@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 08:29:39 +0100
+Subject: [PATCH] net: dsa: mt7530: stop the hardware PHY polling of the
+ EN751221
+
+The switch of the EN751221 has an MDIO master of its own. Bits 30:24 of
+register 0x7018 start it, and it then reads the PHYs on its own
+schedule. The bus lock cannot serialize it with the accesses through
+the indirect access register.
+
+It runs after the switch reset: in a register dump of an EN7526F, taken
+with a driver that never writes 0x7018, the MAC of port 4 has no forced
+link and still follows the PHY.
+
+The PHY drivers calibrate with sequences of page and MMD accesses. A
+poll in the middle of such a sequence can send a write to another
+register. Stop the poller after the reset, before the MDIO bus
+registers, and wait for a transaction in flight.
+
+The port MACs do not need the poller. mt7531_setup_common() puts them
+into force mode, and phylink sets link, speed and duplex from the PHY
+state.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ drivers/net/dsa/mt7530.c | 6 +++++-
+ drivers/net/dsa/mt7530.h | 3 +++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -3422,10 +3422,14 @@ static int mt7988_setup(struct dsa_switc
+ 	 * EN751221 is an MT7530 but it is MMIO so setup is largely the same
+ 	 * as the MMIO MT7531, but CHG_TRAP and INDIRECT_ACCESS must be set.
+ 	 */
+-	if (priv->id == ID_EN751221)
++	if (priv->id == ID_EN751221) {
+ 		mt7530_rmw(priv, MT753X_MTRAP,
+ 			   MT7530_CHG_TRAP | MT7530_PHY_INDIRECT_ACCESS,
+ 			   MT7530_CHG_TRAP);
++		mt7530_clear(priv, EN751221_PHY_POLL_CTRL,
++			     EN751221_PHY_POLL_EN_MASK);
++		usleep_range(1000, 2000);
++	}
+ 
+ 	/* Reset the switch PHYs */
+ 	mt7530_write(priv, MT7530_SYS_CTRL, SYS_CTRL_PHY_RST);
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -504,6 +504,9 @@ enum mt7530_vlan_port_acc_frm {
+ /* Register for system interrupt status */
+ #define MT7530_SYS_INT_STS		0x700c
+ 
++#define EN751221_PHY_POLL_CTRL		0x7018
++#define  EN751221_PHY_POLL_EN_MASK	GENMASK(30, 24)
++
+ /* Register for PHY Indirect Access Control */
+ #define MT7531_PHY_IAC			0x701C
+ #define  MT7531_PHY_ACS_ST		BIT(31)
