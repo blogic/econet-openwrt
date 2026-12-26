@@ -1,0 +1,158 @@
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 12:00:00 +0100
+Subject: [PATCH] net: sync TTL and TOS of fraglist GSO segments with the head
+
+When a fraglist GRO skb is forwarded, the forwarding path decrements the
+TTL or hop limit of the head only. This does not need the flowtable:
+ip_forward() and ip6_forward() change the head only, and the list is
+segmented at transmit. skb_segment_list() then restores the members with
+their own network headers, which still carry the TTL they arrived with.
+The list csum helpers already sync the addresses and ports that NAT
+rewrote on the head, but not the TTL.
+
+To reproduce, forward a TCP bulk flow through a router with rx-gro-list
+on and capture at the far side. In one such capture, 84.5 % of the
+segments left with the TTL they arrived with; only the head of each GRO
+list and segments that were not merged were decremented.
+
+The same applies to the TOS or traffic class: a DSCP rewrite on the
+head, by an nft rule or a flowtable action, does not reach the members.
+
+GRO only merges packets with equal TTL and TOS (IPv4) or equal hop limit,
+traffic class and flow label (IPv6), so after forwarding the head holds
+the correct value for the whole list. Copy it to each segment in the
+list csum helpers, with an incremental update of the IPv4 header
+checksum, and include the fields in the test that skips the walk when
+nothing differs. The TCP and UDP checksums do not cover these fields.
+
+The qdisc runs before segmentation, so an ECN CE mark that an AQM sets
+on the head now reaches every segment of the list, as it does for a
+plain GSO skb.
+
+Local UDP receive of a fraglist skb (udp_rcv_segment()) also runs the
+helper. Nothing rewrote the head there, so the walk is skipped and
+nothing changes.
+
+Fixing this in the flowtable instead would leave ip_forward() and
+ip6_forward() wrong.
+
+Fixes: bee88cd5bd83 ("net: add support for segmenting TCP fraglist GSO packets")
+Fixes: 9fd1ff5d2ac7 ("udp: Support UDP fraglist GRO/GSO.")
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+--- a/include/net/ip.h
++++ b/include/net/ip.h
+@@ -434,6 +434,20 @@ static inline dscp_t ip4h_dscp(const str
+ 	return inet_dsfield_to_dscp(ip4h->tos);
+ }
+ 
++static inline void ip_copy_tos_ttl(struct iphdr *iph, const struct iphdr *src)
++{
++	if (iph->tos != src->tos) {
++		csum_replace2(&iph->check, htons(iph->tos), htons(src->tos));
++		iph->tos = src->tos;
++	}
++
++	if (iph->ttl != src->ttl) {
++		csum_replace2(&iph->check, htons(iph->ttl << 8),
++			      htons(src->ttl << 8));
++		iph->ttl = src->ttl;
++	}
++}
++
+ static inline int ip_mtu_locked(const struct dst_entry *dst)
+ {
+ 	const struct rtable *rt = dst_rtable(dst);
+--- a/include/net/ipv6.h
++++ b/include/net/ipv6.h
+@@ -1047,6 +1047,13 @@ static inline __be32 ip6_flowlabel(const
+ 	return *(__be32 *)hdr & IPV6_FLOWLABEL_MASK;
+ }
+ 
++static inline void ip6_copy_flow_hlim(struct ipv6hdr *hdr,
++				      const struct ipv6hdr *src)
++{
++	*(__be32 *)hdr = *(const __be32 *)src;
++	hdr->hop_limit = src->hop_limit;
++}
++
+ static inline u8 ip6_tclass(__be32 flowinfo)
+ {
+ 	return ntohl(flowinfo & IPV6_TCLASS_MASK) >> IPV6_TCLASS_SHIFT;
+--- a/net/ipv4/tcp_offload.c
++++ b/net/ipv4/tcp_offload.c
+@@ -67,13 +67,15 @@ static struct sk_buff *__tcpv4_gso_segme
+ 	iph2 = ip_hdr(seg->next);
+ 
+ 	if (!(*(const u32 *)&th->source ^ *(const u32 *)&th2->source) &&
+-	    iph->daddr == iph2->daddr && iph->saddr == iph2->saddr)
++	    iph->daddr == iph2->daddr && iph->saddr == iph2->saddr &&
++	    iph->ttl == iph2->ttl && iph->tos == iph2->tos)
+ 		return segs;
+ 
+ 	while ((seg = seg->next)) {
+ 		th2 = tcp_hdr(seg);
+ 		iph2 = ip_hdr(seg);
+ 
++		ip_copy_tos_ttl(iph2, iph);
+ 		__tcpv4_gso_segment_csum(seg,
+ 					 &iph2->saddr, iph->saddr,
+ 					 &th2->source, th->source);
+--- a/net/ipv4/udp_offload.c
++++ b/net/ipv4/udp_offload.c
+@@ -387,13 +387,16 @@ static struct sk_buff *__udpv4_gso_segme
+ 	if ((udp_hdr(seg)->dest == udp_hdr(seg->next)->dest) &&
+ 	    (udp_hdr(seg)->source == udp_hdr(seg->next)->source) &&
+ 	    (ip_hdr(seg)->daddr == ip_hdr(seg->next)->daddr) &&
+-	    (ip_hdr(seg)->saddr == ip_hdr(seg->next)->saddr))
++	    (ip_hdr(seg)->saddr == ip_hdr(seg->next)->saddr) &&
++	    (ip_hdr(seg)->ttl == ip_hdr(seg->next)->ttl) &&
++	    (ip_hdr(seg)->tos == ip_hdr(seg->next)->tos))
+ 		return segs;
+ 
+ 	while ((seg = seg->next)) {
+ 		uh2 = udp_hdr(seg);
+ 		iph2 = ip_hdr(seg);
+ 
++		ip_copy_tos_ttl(iph2, iph);
+ 		__udpv4_gso_segment_csum(seg,
+ 					 &iph2->saddr, &iph->saddr,
+ 					 &uh2->source, &uh->source);
+@@ -445,13 +448,16 @@ static struct sk_buff *__udpv6_gso_segme
+ 
+ 	if (!(*(const u32 *)&uh->source ^ *(const u32 *)&uh2->source) &&
+ 	    ipv6_addr_equal(&iph->saddr, &iph2->saddr) &&
+-	    ipv6_addr_equal(&iph->daddr, &iph2->daddr))
++	    ipv6_addr_equal(&iph->daddr, &iph2->daddr) &&
++	    *(const __be32 *)iph == *(const __be32 *)iph2 &&
++	    iph->hop_limit == iph2->hop_limit)
+ 		return segs;
+ 
+ 	while ((seg = seg->next)) {
+ 		uh2 = udp_hdr(seg);
+ 		iph2 = ipv6_hdr(seg);
+ 
++		ip6_copy_flow_hlim(iph2, iph);
+ 		__udpv6_gso_segment_csum(seg, &iph2->saddr, &iph->saddr,
+ 					 &uh2->source, uh->source);
+ 		__udpv6_gso_segment_csum(seg, &iph2->daddr, &iph->daddr,
+--- a/net/ipv6/tcpv6_offload.c
++++ b/net/ipv6/tcpv6_offload.c
+@@ -141,13 +141,16 @@ static struct sk_buff *__tcpv6_gso_segme
+ 
+ 	if (!(*(const u32 *)&th->source ^ *(const u32 *)&th2->source) &&
+ 	    ipv6_addr_equal(&iph->saddr, &iph2->saddr) &&
+-	    ipv6_addr_equal(&iph->daddr, &iph2->daddr))
++	    ipv6_addr_equal(&iph->daddr, &iph2->daddr) &&
++	    *(const __be32 *)iph == *(const __be32 *)iph2 &&
++	    iph->hop_limit == iph2->hop_limit)
+ 		return segs;
+ 
+ 	while ((seg = seg->next)) {
+ 		th2 = tcp_hdr(seg);
+ 		iph2 = ipv6_hdr(seg);
+ 
++		ip6_copy_flow_hlim(iph2, iph);
+ 		__tcpv6_gso_segment_csum(seg, &iph2->saddr, &iph->saddr,
+ 					 &th2->source, th->source);
+ 		__tcpv6_gso_segment_csum(seg, &iph2->daddr, &iph->daddr,
