@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:10:00 +0100
+Subject: [PATCH] netfilter: flowtable: add the PPPoE session to the match of
+ a rule
+
+A flow that comes in through a PPPoE session has the session ID in its
+tuple. nf_flow_rule_match() passes only VLAN tags on, so a driver gets the
+rule of a plain IP flow and cannot tell the two apart.
+
+Fill the PPPoE key: the session ID, the PPP protocol and the EtherType, in
+the form that the flow dissector uses.
+
+A driver that checks used_keys against a list of its own now refuses such
+a rule. Of the drivers that take flowtable rules this is mlx5:
+__parse_cls_flower() has no PPPoE key in its list. Until now it took the
+rule as a match on plain IP, which is not the EtherType of a session
+frame. The flow stays in the software path. The PPE code of mediatek and
+airoha, which mtk_wed and mt76 use too, reads only the keys that it knows
+and takes the same rules as before.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -25,6 +25,7 @@ struct nf_flow_key {
+ 	struct flow_dissector_key_basic			basic;
+ 	struct flow_dissector_key_vlan			vlan;
+ 	struct flow_dissector_key_vlan			cvlan;
++	struct flow_dissector_key_pppoe			pppoe;
+ 	union {
+ 		struct flow_dissector_key_ipv4_addrs	ipv4;
+ 		struct flow_dissector_key_ipv6_addrs	ipv6;
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -89,6 +89,29 @@ static void nf_flow_rule_vlan_match(stru
+ 	mask->vlan_tpid = 0xffff;
+ }
+ 
++static void nf_flow_rule_pppoe_match(struct nf_flow_match *match,
++				     const struct flow_offload_tuple *tuple)
++{
++	struct flow_dissector_key_pppoe *mask = &match->mask.pppoe;
++	struct flow_dissector_key_pppoe *key = &match->key.pppoe;
++	int i;
++
++	for (i = 0; i < tuple->encap_num; i++)
++		if (tuple->encap[i].proto == htons(ETH_P_PPP_SES))
++			break;
++
++	if (i == tuple->encap_num)
++		return;
++
++	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_PPPOE, pppoe);
++	key->session_id = htons(tuple->encap[i].id);
++	key->ppp_proto = tuple->l3proto == AF_INET6 ? htons(PPP_IPV6) :
++						      htons(PPP_IP);
++	key->type = htons(ETH_P_PPP_SES);
++	memset(mask, 0xff, sizeof(*mask));
++	match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_PPPOE);
++}
++
+ static int nf_flow_rule_match(struct nf_flow_match *match,
+ 			      const struct flow_offload_tuple *tuple,
+ 			      struct dst_entry *other_dst)
+@@ -149,6 +172,8 @@ static int nf_flow_rule_match(struct nf_
+ 		}
+ 	}
+ 
++	nf_flow_rule_pppoe_match(match, tuple);
++
+ 	switch (tuple->l3proto) {
+ 	case AF_INET:
+ 		key->control.addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
