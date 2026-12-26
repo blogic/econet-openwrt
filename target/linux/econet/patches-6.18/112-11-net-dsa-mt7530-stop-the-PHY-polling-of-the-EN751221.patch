@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Papa <pcristian292@gmail.com>
+Date: Sat, 26 Dec 2026 17:40:00 -0300
+Subject: [PATCH] net: dsa: mt7530: stop the PHY polling of the EN751221
+ before its bus registers
+
+With a second switch on the MDIO bus of the on-die switch, the probe
+function registers that bus long before mt7988_setup() runs. The boot
+loader leaves the MDIO master of the switch polling the PHYs, so the
+probe of the second switch shares the bus with transactions that the bus
+lock does not cover.
+
+Stop the poller, and select direct access to the PHYs, as soon as the
+bus is set up. mt7988_setup() still does both, because the reset of the
+switch restores the defaults.
+
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+---
+ drivers/net/dsa/mt7530.c | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -2807,6 +2807,20 @@ mt7530_free_mdio_irq(struct mt7530_priv *priv)
+ 	}
+ }
+ 
++/*
++ * Direct access to the PHYs, and no transactions of the MDIO master of the
++ * switch: it polls the PHYs on its own schedule, without the bus lock.
++ */
++static void
++en751221_mdio_setup(struct mt7530_priv *priv)
++{
++	mt7530_rmw(priv, MT753X_MTRAP,
++		   MT7530_CHG_TRAP | MT7530_PHY_INDIRECT_ACCESS,
++		   MT7530_CHG_TRAP);
++	mt7530_clear(priv, EN751221_PHY_POLL_CTRL, EN751221_PHY_POLL_EN_MASK);
++	usleep_range(1000, 2000);
++}
++
+ int
+ mt7530_setup_mdio(struct mt7530_priv *priv)
+ {
+@@ -2821,6 +2835,9 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
+ 	if (priv->child_bus)
+ 		return 0;
+ 
++	if (priv->id == ID_EN751221)
++		en751221_mdio_setup(priv);
++
+ 	ret = mt7530_setup_irq(priv);
+ 	if (ret)
+ 		return ret;
+@@ -3913,12 +3930,7 @@ static int mt7988_setup(struct dsa_switch *ds)
+ 	 * as the MMIO MT7531, but CHG_TRAP and INDIRECT_ACCESS must be set.
+ 	 */
+ 	if (priv->id == ID_EN751221) {
+-		mt7530_rmw(priv, MT753X_MTRAP,
+-			   MT7530_CHG_TRAP | MT7530_PHY_INDIRECT_ACCESS,
+-			   MT7530_CHG_TRAP);
+-		mt7530_clear(priv, EN751221_PHY_POLL_CTRL,
+-			     EN751221_PHY_POLL_EN_MASK);
+-		usleep_range(1000, 2000);
++		en751221_mdio_setup(priv);
+ 		mt7530_rmw(priv, EN751221_GFCCR0, EN751221_GFCCR0_BUFFER_MASK,
+ 			   EN751221_GFCCR0_BUFFER);
+ 	}

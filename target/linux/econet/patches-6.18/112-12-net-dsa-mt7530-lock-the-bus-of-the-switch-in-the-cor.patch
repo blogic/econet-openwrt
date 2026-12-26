@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Papa <pcristian292@gmail.com>
+Date: Sat, 26 Dec 2026 17:40:00 -0300
+Subject: [PATCH] net: dsa: mt7530: lock the bus of the switch in the core
+ register accesses
+
+An access to a core register is a sequence of MMD accesses to a PHY.
+core_write() and core_rmw() hold the lock of the parent bus for it. A
+memory mapped switch has no parent bus and uses its own one, but then
+nothing is locked, and an access of a PHY driver or of the switch
+downstream can come in between. Lock the bus that is used.
+
+Also unregister the switch if its MDIO bus fails to register at the end
+of the probe function.
+
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+---
+ drivers/net/dsa/mt7530-mmio.c | 2 ++
+ drivers/net/dsa/mt7530.c      | 8 ++++----
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+--- a/drivers/net/dsa/mt7530-mmio.c
++++ b/drivers/net/dsa/mt7530-mmio.c
+@@ -82,6 +82,8 @@ mt7988_probe(struct platform_device *pdev)
+ 	if (mnp) {
+ 		of_node_put(mnp);
+ 		ret = mt7530_setup_mdio(priv);
++		if (ret)
++			dsa_unregister_switch(priv->ds);
+ 	}
+ 
+ 	return ret;
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -84,7 +84,7 @@ core_write(struct mt7530_priv *priv, u32 reg, u32 val)
+ 	if (WARN_ON_ONCE(!bus))
+ 		return;
+ 
+-	mt7530_mutex_lock(priv);
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
+ 
+ 	/* Write the desired MMD Devad */
+ 	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+@@ -111,7 +111,7 @@ err:
+ 	if (ret < 0)
+ 		dev_err(&bus->dev, "failed to write mmd register\n");
+ 
+-	mt7530_mutex_unlock(priv);
++	mutex_unlock(&bus->mdio_lock);
+ }
+ 
+ static void
+@@ -127,7 +127,7 @@ core_rmw(struct mt7530_priv *priv, u32 reg, u32 mask, u32 set)
+ 	if (WARN_ON_ONCE(!bus))
+ 		return;
+ 
+-	mt7530_mutex_lock(priv);
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
+ 
+ 	/* Write the desired MMD Devad */
+ 	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+@@ -163,7 +163,7 @@ err:
+ 	if (ret < 0)
+ 		dev_err(&bus->dev, "failed to write mmd register\n");
+ 
+-	mt7530_mutex_unlock(priv);
++	mutex_unlock(&bus->mdio_lock);
+ }
+ 
+ static void

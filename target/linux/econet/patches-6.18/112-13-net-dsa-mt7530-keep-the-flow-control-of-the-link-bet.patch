@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Papa <pcristian292@gmail.com>
+Date: Sat, 26 Dec 2026 17:50:00 -0300
+Subject: [PATCH] net: dsa: mt7530: keep the flow control of the link between
+ the switches
+
+The training of the TRGMII link writes the control register of both
+ports, which clears the flow control that phylink has just set from the
+device tree. A pause frame of a slow device on a LAN port then stops at
+the second switch, which drops the downstream frames at its ingress.
+
+Carry the two flow control bits of each port over the training.
+
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+---
+ drivers/net/dsa/mt7530.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -655,9 +655,16 @@ en751221_trgmii_pair_setup(struct mt7530_priv *ext, int ext_port,
+ 	u8 default_taps_ondie[NUM_TRGMII_CTRL];
+ 	u8 default_taps_ext[NUM_TRGMII_CTRL];
+ 	u32 mcr_down, mcr_up;
++	u32 ondie_fc, ext_fc;
+ 	u32 reg_val;
+ 	int channel;
+ 
++	/* BOTH: Keep the flow control that phylink has set */
++	ondie_fc = mt7530_read(ondie, MT753X_PMCR_P(ondie_port)) &
++		   (PMCR_FORCE_TX_FC_EN | PMCR_FORCE_RX_FC_EN);
++	ext_fc = mt7530_read(ext, MT753X_PMCR_P(ext_port)) &
++		 (PMCR_FORCE_TX_FC_EN | PMCR_FORCE_RX_FC_EN);
++
+ 	/* BOTH: Put interfaces in a downed state */
+ 	mcr_down = PMCR_IFG_XMIT(PMCR_IFG_XMIT_64) | PMCR_MAC_MODE |
+ 		   MT7530_FORCE_MODE | PMCR_MAC_RX_EN | PMCR_BACKOFF_EN |
+@@ -687,8 +694,8 @@ en751221_trgmii_pair_setup(struct mt7530_priv *ext, int ext_port,
+ 
+ 	/* BOTH: Ports up */
+ 	mcr_up = mcr_down | PMCR_MAC_TX_EN | PMCR_FORCE_LNK;
+-	mt7530_write(ondie, MT753X_PMCR_P(ondie_port), mcr_up);
+-	mt7530_write(ext, MT753X_PMCR_P(ext_port), mcr_up);
++	mt7530_write(ondie, MT753X_PMCR_P(ondie_port), mcr_up | ondie_fc);
++	mt7530_write(ext, MT753X_PMCR_P(ext_port), mcr_up | ext_fc);
+ 
+ 	/* MCM: Set Ext->SoC TX delay to 0 */
+ 	for (channel = 0; channel < NUM_TRGMII_CTRL; channel++)

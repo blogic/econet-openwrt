@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Caleb James DeLisle <cjd@cjdns.fr>
+Date: Mon, 16 Nov 2026 18:33:29 +0000
+Subject: [PATCH] net: dsa: mediatek: support PLL setup on MMIO MT7530
+
+On MT7530 and MT7531, PHYs are an integral part of the switch. However,
+on MT7530, certain configuration such as PLL setup is done via special
+registers on one of the PHYs.
+
+In an MMIO implementation, the MDIO bus is part of the switch itself.
+This bus is already setup for PHY calibration so begin using it for
+core switch PLL setup.
+
+Link: https://lore.kernel.org/netdev/20261116183332.168858-1-cjd@cjdns.fr/
+Signed-off-by: Caleb James DeLisle <cjd@cjdns.fr>
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+---
+ drivers/net/dsa/mt7530.c | 15 +++++++++++++++
+ drivers/net/dsa/mt7530.h |  4 ++++
+ 2 files changed, 19 insertions(+)
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -75,6 +75,12 @@ core_write(struct mt7530_priv *priv, u32 reg, u32 val)
+ 	struct mii_bus *bus = priv->bus;
+ 	int ret;
+ 
++	if (!bus)
++		bus = priv->child_bus;
++
++	if (WARN_ON_ONCE(!bus))
++		return;
++
+ 	mt7530_mutex_lock(priv);
+ 
+ 	/* Write the desired MMD Devad */
+@@ -112,6 +118,12 @@ core_rmw(struct mt7530_priv *priv, u32 reg, u32 mask, u32 set)
+ 	u32 val;
+ 	int ret;
+ 
++	if (!bus)
++		bus = priv->child_bus;
++
++	if (WARN_ON_ONCE(!bus))
++		return;
++
+ 	mt7530_mutex_lock(priv);
+ 
+ 	/* Write the desired MMD Devad */
+@@ -2592,8 +2604,11 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
+ 	if (priv->irq_domain && !mnp)
+ 		mt7530_setup_mdio_irq(priv);
+ 
++	priv->child_bus = bus;
++
+ 	ret = devm_of_mdiobus_register(dev, bus, mnp);
+ 	if (ret) {
++		priv->child_bus = NULL;
+ 		dev_err(dev, "failed to register MDIO bus: %d\n", ret);
+ 		if (priv->irq_domain && !mnp)
+ 			mt7530_free_mdio_irq(priv);
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -876,6 +876,9 @@ struct mt753x_info {
+  * @dev:		The device pointer
+  * @ds:			The pointer to the dsa core structure
+  * @bus:		The bus used for the device and built-in PHY
++ * @child_bus:		The bus created by the device, on MDIO implementations
++ *			this is bus indirectly accesses `bus`, on MMIO
++ *			implementations this bus is part of the switch.
+  * @regmap:		The regmap instance representing all switch registers
+  * @rstc:		The pointer to reset control used by MCM
+  * @core_pwr:		The power supplied into the core
+@@ -904,6 +907,7 @@ struct mt7530_priv {
+ 	struct device		*dev;
+ 	struct dsa_switch	*ds;
+ 	struct mii_bus		*bus;
++	struct mii_bus		*child_bus;
+ 	struct regmap		*regmap;
+ 	struct reset_control	*rstc;
+ 	struct regulator	*core_pwr;

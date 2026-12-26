@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Caleb James DeLisle <cjd@cjdns.fr>
+Date: Mon, 16 Nov 2026 18:33:26 +0000
+Subject: [PATCH] net: dsa: mt7530: get ctrl phy addr using a function
+
+The MDIO MT7530 has 5 integrated PHYs, of these, the first PHY has
+the additional registers that are used for such things as configuring
+the clock configuration for the switch. The switch is typically on
+MDIO address 31 and the PHYs are 0, 1, 2, 3, and 4 with 0 being the
+special one. So taking the address of mdiodev (the switch) add 1 and
+modulo 31 finds the first PHY.
+
+However there are a number of MMIO based implementations of MT7530
+and on these, mdiodev is NULL though they often still have a control
+PHY for the purpose. Move MT753X_CTRL_PHY_ADDR to a function which
+handles the NULL condition somewhat more gracefully and allows a
+place for MMIO implementations to add special case handling to
+provide their control PHY address.
+
+Link: https://lore.kernel.org/netdev/20261116183332.168858-1-cjd@cjdns.fr/
+Signed-off-by: Caleb James DeLisle <cjd@cjdns.fr>
+[Adapted to the bus accesses of 6.18.]
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+---
+ drivers/net/dsa/mt7530.c | 35 ++++++++++++++++++++++-------------
+ drivers/net/dsa/mt7530.h |  2 --
+ 2 files changed, 22 insertions(+), 15 deletions(-)
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -46,6 +46,15 @@ static const struct mt7530_mib_desc mt7530_mib[] = {
+ 	MIB_DESC(1, MT7530_PORT_MIB_RX_ARL_DROP, "RxArlDrop"),
+ };
+ 
++static int
++mt753x_ctrl_phy_addr(struct mt7530_priv *priv)
++{
++	if (WARN_ON_ONCE(!priv->mdiodev))
++		return 0;
++
++	return (priv->mdiodev->addr + 1) & (PHY_MAX_ADDR - 1);
++}
++
+ static void
+ mt7530_mutex_lock(struct mt7530_priv *priv)
+ {
+@@ -69,25 +78,25 @@ core_write(struct mt7530_priv *priv, u32 reg, u32 val)
+ 	mt7530_mutex_lock(priv);
+ 
+ 	/* Write the desired MMD Devad */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_CTRL, MDIO_MMD_VEND2);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	/* Write the desired MMD register address */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_DATA, reg);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	/* Select the Function : DATA with no post increment */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_CTRL, MDIO_MMD_VEND2 | MII_MMD_CTRL_NOINCR);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	/* Write the data into MMD's selected register */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_DATA, val);
+ err:
+ 	if (ret < 0)
+@@ -106,25 +115,25 @@ core_rmw(struct mt7530_priv *priv, u32 reg, u32 mask, u32 set)
+ 	mt7530_mutex_lock(priv);
+ 
+ 	/* Write the desired MMD Devad */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_CTRL, MDIO_MMD_VEND2);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	/* Write the desired MMD register address */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_DATA, reg);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	/* Select the Function : DATA with no post increment */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_CTRL, MDIO_MMD_VEND2 | MII_MMD_CTRL_NOINCR);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	/* Read the content of the MMD's selected register */
+-	ret = bus->read(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->read(bus, mt753x_ctrl_phy_addr(priv),
+ 			MII_MMD_DATA);
+ 	if (ret < 0)
+ 		goto err;
+@@ -133,7 +142,7 @@ core_rmw(struct mt7530_priv *priv, u32 reg, u32 mask, u32 set)
+ 	val &= ~mask;
+ 	val |= set;
+ 	/* Write the data into MMD's selected register */
+-	ret = bus->write(bus, MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++	ret = bus->write(bus, mt753x_ctrl_phy_addr(priv),
+ 			 MII_MMD_DATA, val);
+ err:
+ 	if (ret < 0)
+@@ -2776,7 +2785,7 @@ mt7531_setup(struct dsa_switch *ds)
+ 	 * mt7531_ind_mmd_phy_[read,write] to complete this function.
+ 	 */
+ 	ret = mt7531_ind_c45_phy_read(priv,
+-				      MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++				      mt753x_ctrl_phy_addr(priv),
+ 				      MDIO_MMD_VEND2, CORE_PLL_GROUP4);
+ 	if (ret < 0)
+ 		return ret;
+@@ -2785,14 +2794,14 @@ mt7531_setup(struct dsa_switch *ds)
+ 	val |= MT7531_RG_SYSPLL_DMY2 | MT7531_PHY_PLL_BYPASS_MODE;
+ 	val &= ~MT7531_PHY_PLL_OFF;
+ 	ret = mt7531_ind_c45_phy_write(priv,
+-				       MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr),
++				       mt753x_ctrl_phy_addr(priv),
+ 				       MDIO_MMD_VEND2, CORE_PLL_GROUP4, val);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	/* Disable EEE advertisement on the switch PHYs. */
+-	for (i = MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr);
+-	     i < MT753X_CTRL_PHY_ADDR(priv->mdiodev->addr) + MT7530_NUM_PHYS;
++	for (i = mt753x_ctrl_phy_addr(priv);
++	     i < mt753x_ctrl_phy_addr(priv) + MT7530_NUM_PHYS;
+ 	     i++) {
+ 		mt7531_ind_c45_phy_write(priv, i, MDIO_MMD_AN, MDIO_AN_EEE_ADV,
+ 					 0);
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -747,8 +747,6 @@ enum mt7531_xtal_fsel {
+ #define  MT7531_PHY_PLL_OFF		BIT(5)
+ #define  MT7531_PHY_PLL_BYPASS_MODE	BIT(4)
+ 
+-#define MT753X_CTRL_PHY_ADDR(addr)	((addr + 1) & 0x1f)
+-
+ #define CORE_PLL_GROUP5			0x404
+ #define  RG_LCDDS_PCW_NCPO1(x)		((x) & 0xffff)
+ 
