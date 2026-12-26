@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 11:40:00 +0100
+Subject: [PATCH] net: dsa: mt7530: set the buffer fields of the global word
+ of the EN751221
+
+The reset of the switch leaves offset 0x1fe0 at 0xa0087864. The stock
+firmware of the EN751221 writes 0x80083020 there at every boot.
+
+Set the two low byte fields to the stock values: bits 15:8 from 0x78 to
+0x30 and bits 7:0 from 0x64 to 0x20. No available source names these
+fields, so they carry neutral names. The other bits keep the value of
+the chip.
+
+On an EN7526F, with these fields written by hand and without DSA, a TCP
+download that the frame engine forwards went from about 630 to about
+933 Mbit/s (medians of five alternated runs each). The share of dropped
+frames at port 6 stayed near 1.35 %. With the new values the switch
+takes a longer burst before it drops.
+
+With DSA the gain is not measured yet; it is expected from the
+measurement without DSA. With DSA only the reset value ran, at 543 and
+639 Mbit/s.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ drivers/net/dsa/mt7530.c |    2 ++
+ drivers/net/dsa/mt7530.h |   11 +++++++++++
+ 2 files changed, 13 insertions(+)
+
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -3429,6 +3429,8 @@ static int mt7988_setup(struct dsa_switc
+ 		mt7530_clear(priv, EN751221_PHY_POLL_CTRL,
+ 			     EN751221_PHY_POLL_EN_MASK);
+ 		usleep_range(1000, 2000);
++		mt7530_rmw(priv, EN751221_GFCCR0, EN751221_GFCCR0_BUFFER_MASK,
++			   EN751221_GFCCR0_BUFFER);
+ 	}
+ 
+ 	/* Reset the switch PHYs */
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -267,6 +267,17 @@ enum mt7530_vlan_egress_attr {
+ #define  EGR_BC_CRC			0x4	/* crc */
+ #define  EGR_BC_CRC_IPG_PREAMBLE	0x18	/* crc + ipg + preamble */
+ 
++#define EN751221_GFCCR0			0x1fe0
++#define  EN751221_GFCCR0_FIELD1_MASK	GENMASK(15, 8)
++#define  EN751221_GFCCR0_FIELD0_MASK	GENMASK(7, 0)
++#define  EN751221_GFCCR0_FIELD1		0x30
++#define  EN751221_GFCCR0_FIELD0		0x20
++#define  EN751221_GFCCR0_BUFFER_MASK	(EN751221_GFCCR0_FIELD1_MASK | \
++					 EN751221_GFCCR0_FIELD0_MASK)
++#define  EN751221_GFCCR0_BUFFER	\
++	(FIELD_PREP(EN751221_GFCCR0_FIELD1_MASK, EN751221_GFCCR0_FIELD1) | \
++	 FIELD_PREP(EN751221_GFCCR0_FIELD0_MASK, EN751221_GFCCR0_FIELD0))
++
+ /* Register for port STP state control */
+ #define MT7530_SSP_P(x)			(0x2000 + ((x) * 0x100))
+ #define  FID_PST(fid, state)		(((state) & 0x3) << ((fid) * 2))
