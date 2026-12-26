@@ -69,6 +69,26 @@ define Device/smartfiber_xp8421-b
 endef
 TARGET_DEVICES += smartfiber_xp8421-b
 
+# For OpenWrt's U-Boot in place of the vendor boot loader: the kernel and the
+# root file system are one FIT image in a UBI volume.
+define Device/tplink_archer-xr500v-v1
+  DEVICE_VENDOR := TP-Link
+  DEVICE_MODEL := Archer XR500v
+  DEVICE_VARIANT := v1
+  DEVICE_DTS := en751221_tplink_archer-xr500v-v1
+  KERNEL_IN_UBI := 1
+  KERNEL := kernel-bin
+  KERNEL_INITRAMFS := kernel-bin | fit none $$(KDIR)/image-$$(DEVICE_DTS).dtb
+  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
+  IMAGES := sysupgrade.itb
+  IMAGE/sysupgrade.itb := append-kernel | \
+    fit none $$(KDIR)/image-$$(DEVICE_DTS).dtb external-static-with-rootfs | \
+    append-metadata
+  DEVICE_PACKAGES := fitblk kmod-usb3 kmod-mt7603 kmod-mt76x2 \
+	-kmod-econet-eth kmod-en751221-eth
+endef
+TARGET_DEVICES += tplink_archer-xr500v-v1
+
 # NOTE: This will not work for upgrading from factory because it requires a cryptographic signature
 #       however, it it can be flashed, then it will boot correctly.
 define Device/tplink_archer-vr1200v-v2

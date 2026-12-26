@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+#include "en751221g.dtsi"
+
+/ {
+	model = "TP-Link Archer XR500v v1";
+	compatible = "tplink,archer-xr500v-v1", "econet,en751221g", "econet,en751221";
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x10000000>;
+	};
+
+	chosen {
+		stdout-path = "/serial@1fbf0000:115200";
+		rootdisk = <&ubi_fit>;
+		bootargs = "console=ttyS0,115200 ubi.block=0,fit root=/dev/fit0 rootwait";
+		linux,usable-memory-range = <0x00020000 0x0ffe0000>;
+	};
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-0 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&pinctrl 6 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&pinctrl 2 GPIO_ACTIVE_LOW>;
+		};
+
+		led-2 {
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			gpios = <&pinctrl 24 GPIO_ACTIVE_LOW>;
+		};
+
+		led-3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN_ONLINE;
+			gpios = <&pinctrl 28 GPIO_ACTIVE_LOW>;
+		};
+
+		led-4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&pinctrl 7 GPIO_ACTIVE_LOW>;
+		};
+
+		led-5 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&pinctrl 11 GPIO_ACTIVE_LOW>;
+		};
+
+		led-6 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			function-enumerator = <1>;
+			gpios = <&pinctrl 25 GPIO_ACTIVE_LOW>;
+		};
+
+		led-7 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			function-enumerator = <2>;
+			gpios = <&pinctrl 26 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <20>;
+
+		key-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&pinctrl 0 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		key-wifi {
+			label = "wifi";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+
+		key-wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&pinctrl 9 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+/*
+ * Layout of OpenWrt's U-Boot for this board: the DDR stage and U-Boot in the
+ * first MiB, one UBI partition for the rest. The installer copies the factory
+ * "misc" partition into a volume of the same name, so the factory data keeps
+ * its offsets.
+ */
+&nand {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "u-boot";
+			reg = <0x0 0x100000>;
+			read-only;
+		};
+
+		partition@100000 {
+			label = "ubi";
+			compatible = "linux,ubi";
+			reg = <0x100000 0x7f00000>;
+
+			volumes {
+				ubi-volume-misc {
+					volname = "misc";
+
+					nvmem-layout {
+						compatible = "fixed-layout";
+						#address-cells = <1>;
+						#size-cells = <1>;
+
+						/* The LAN address. WAN is +1, Wi-Fi is +2. */
+						macaddr_misc_f100: macaddr@f100 {
+							compatible = "mac-base";
+							reg = <0xf100 0x6>;
+							#nvmem-cell-cells = <1>;
+						};
+
+						eeprom_misc_e0000: eeprom@e0000 {
+							/* MT7662 */
+							reg = <0xe0000 0x200>;
+						};
+					};
+				};
+
+				ubi_fit: ubi-volume-fit {
+					volname = "fit";
+				};
+			};
+		};
+	};
+};
+
+&gpio0 {
+	status = "disabled";
+};
+
+&gpio1 {
+	status = "disabled";
+};
+
+&pio {
+	status = "okay";
+};
+
+/*
+ * GPIO 16 is the transmitter disable line of the optical front end, GPIO 27
+ * switches off the 3.3 V supply of its transmitter. Both are active high.
+ * Nothing drives the EN7570 laser driver of this board yet, so keep the
+ * transmitter dark, whatever the boot loader left behind.
+ */
+&pinctrl {
+	pon-tx-disable-hog {
+		gpio-hog;
+		gpios = <16 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pon-tx-disable";
+	};
+
+	pon-tx-supply-off-hog {
+		gpio-hog;
+		gpios = <27 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "pon-tx-supply-off";
+	};
+};
+
+&gmac0 {
+	status = "okay";
+	nvmem-cells = <&macaddr_misc_f100 0>;
+	nvmem-cell-names = "mac-address";
+};
+
+/* The LAN sockets are numbered in reverse switch port order. */
+&gsw_port4 {
+	status = "okay";
+	label = "lan1";
+};
+
+&gsw_port3 {
+	status = "okay";
+	label = "lan2";
+};
+
+&gsw_port2 {
+	status = "okay";
+	label = "lan3";
+};
+
+&gsw_port1 {
+	status = "okay";
+	label = "lan4";
+};
+
+&gsw_phy1 {
+	status = "okay";
+};
+
+&gsw_phy2 {
+	status = "okay";
+};
+
+&gsw_phy3 {
+	status = "okay";
+};
+
+&gsw_phy4 {
+	status = "okay";
+};
+
+&usb {
+	/* The connector has no USB3 lane. */
+	mediatek,u3p-dis-msk = <0x1>;
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&slot0 {
+	wifi@0,0 {
+		/*
+		 * MT7603. The flash holds no EEPROM for it and most of its
+		 * eFuse is blank. These are the first 256 bytes the vendor
+		 * driver uses; the rest is zero, and the fields that are in
+		 * the eFuse replace them.
+		 */
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		mediatek,eeprom-data = [
+			03 76 00 00 02 76 03 50 00 01 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 22 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 b8 40 c8 20 00 00 00 40 c8 20 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+			05 00 00 00 a4 00 00 88 00 00 00 00 00 00 00 00
+		];
+		mediatek,eeprom-merge-otp;
+		nvmem-cells = <&macaddr_misc_f100 1>;
+		nvmem-cell-names = "mac-address";
+	};
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&slot1 {
+	wifi@0,0 {
+		/* MT7662 */
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		nvmem-cells = <&eeprom_misc_e0000>, <&macaddr_misc_f100 2>;
+		nvmem-cell-names = "eeprom", "mac-address";
+	};
+};
