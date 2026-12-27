@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 14:50:48 +0100
+Subject: [PATCH] net: airoha: npu: wait longer for a mailbox reply
+
+The NPU firmware answers a mailbox message after its handler returns. The
+handler of the WLAN restart message, which mt76 sends in a recovery, waits
+at least 300 ms for its buffers to drain. The driver gives up after 100 ms,
+and the next message fails too, because the NPU is still busy. WiFi then
+stays down after each recovery.
+
+Wait up to one second. Other messages finish as fast as before.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index a465f01..08e6e51 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -203,7 +203,7 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 	ret = regmap_read_poll_timeout_atomic(npu->regmap,
+ 					      REG_CR_MBQ0_CTRL(3) + offset,
+ 					      val, (val & MBOX_MSG_DONE),
+-					      100, 100 * MSEC_PER_SEC);
++					      100, USEC_PER_SEC);
+ 	if (!ret && FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
+ 		ret = -EINVAL;
+ 
