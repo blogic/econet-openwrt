@@ -1,7 +1,7 @@
 TRX_ENDIAN := be
 
 EN751221_PON_PACKAGES := -kmod-econet-eth kmod-en751221-eth \
-	kmod-en751221-gpon kmod-pon-phy-en751221 kmod-pon-optics-en7571 \
+	kmod-en751221-gpon kmod-pon-phy-en751221 \
 	omcid omcproxy pon-tool
 
 define Device/chinamobile_gs3101
@@ -15,7 +15,8 @@ define Device/chinamobile_gs3101
   IMAGES := tclinux.trx sysupgrade.bin
   IMAGE/tclinux.trx := append-kernel | pad-to $$$$(KERNEL_SIZE) | append-ubi
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 $(EN751221_PON_PACKAGES)
+  DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-pon-optics-en7571 \
+	$(EN751221_PON_PACKAGES)
 endef
 TARGET_DEVICES += chinamobile_gs3101
 
@@ -65,6 +66,7 @@ define Device/smartfiber_xp8421-b
   IMAGES := tclinux.trx
   IMAGE/tclinux.trx := append-kernel | lzma | tclinux-trx
   DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt76x2 \
+	kmod-pon-optics-en7571 \
 	$(EN751221_PON_PACKAGES)
 endef
 TARGET_DEVICES += smartfiber_xp8421-b
@@ -85,7 +87,7 @@ define Device/tplink_archer-xr500v-v1
     fit none $$(KDIR)/image-$$(DEVICE_DTS).dtb external-static-with-rootfs | \
     append-metadata
   DEVICE_PACKAGES := fitblk kmod-usb3 kmod-mt7603 kmod-mt76x2 \
-	-kmod-econet-eth kmod-en751221-eth
+	kmod-pon-optics-en7570 $(EN751221_PON_PACKAGES)
 endef
 TARGET_DEVICES += tplink_archer-xr500v-v1
 

@@ -26,6 +26,12 @@ smartfiber,xp8421-b)
 		commit omci
 	EOT
 	;;
+tplink,archer-xr500v-v1)
+	uci -q batch <<-EOT
+		set omci.onu.optics_hwmon='en7570'
+		commit omci
+	EOT
+	;;
 esac
 
 exit 0

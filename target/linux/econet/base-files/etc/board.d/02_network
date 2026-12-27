@@ -20,6 +20,7 @@ econet_setup_interfaces()
 		;;
 	tplink,archer-xr500v-v1)
 		ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
+		ucidef_set_interface "ponwan" device "eth1" protocol "none"
 		;;
 	smartfiber,xp8421-b)
 		ucidef_set_interface_lan "eth0"

@@ -44,12 +44,14 @@
 			color = <LED_COLOR_ID_GREEN>;
 			function = "pon";
 			gpios = <&pinctrl 2 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-service";
 		};
 
 		led-2 {
 			color = <LED_COLOR_ID_RED>;
 			function = "los";
 			gpios = <&pinctrl 24 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "pon0-los";
 		};
 
 		led-3 {
@@ -151,6 +153,11 @@
 							#nvmem-cell-cells = <1>;
 						};
 
+						calibration_misc_20000: calibration@20000 {
+							/* EN7570 */
+							reg = <0x20000 0x190>;
+						};
+
 						eeprom_misc_e0000: eeprom@e0000 {
 							/* MT7662 */
 							reg = <0xe0000 0x200>;
@@ -178,32 +185,47 @@
 	status = "okay";
 };
 
-/*
- * GPIO 16 is the transmitter disable line of the optical front end, GPIO 27
- * switches off the 3.3 V supply of its transmitter. Both are active high.
- * Nothing drives the EN7570 laser driver of this board yet, so keep the
- * transmitter dark, whatever the boot loader left behind.
- */
-&pinctrl {
-	pon-tx-disable-hog {
-		gpio-hog;
-		gpios = <16 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "pon-tx-disable";
-	};
-
-	pon-tx-supply-off-hog {
-		gpio-hog;
-		gpios = <27 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "pon-tx-supply-off";
-	};
-};
-
 &gmac0 {
 	status = "okay";
 	nvmem-cells = <&macaddr_misc_f100 0>;
 	nvmem-cell-names = "mac-address";
+};
+
+&gmac1 {
+	status = "okay";
+	pon-handle = <&xpon>;
+	nvmem-cells = <&macaddr_misc_f100 1>;
+	nvmem-cell-names = "mac-address";
+};
+
+&xpon {
+	status = "okay";
+	nvmem-cells = <&macaddr_misc_f100 1>;
+	nvmem-cell-names = "mac-address";
+};
+
+/*
+ * Both lines keep the laser off while they are high. GPIO 27 switches the
+ * 3.3 V supply of the transmitter: without it the laser still works in short
+ * bursts, but not at a high upstream rate.
+ */
+&xpon_phy {
+	status = "okay";
+	tx-disable-gpios = <&pinctrl 16 GPIO_ACTIVE_HIGH>;
+	vcc-disable-gpios = <&pinctrl 27 GPIO_ACTIVE_HIGH>;
+	econet,optics = <&optics>;
+};
+
+&i2c0 {
+	status = "okay";
+	pinctrl-0 = <&i2c_pins>, <&pon_tx_disable_pins>;
+
+	optics: optics@70 {
+		compatible = "econet,en7570";
+		reg = <0x70>;
+		nvmem-cells = <&calibration_misc_20000>;
+		nvmem-cell-names = "calibration";
+	};
 };
 
 /* The LAN sockets are numbered in reverse switch port order. */
