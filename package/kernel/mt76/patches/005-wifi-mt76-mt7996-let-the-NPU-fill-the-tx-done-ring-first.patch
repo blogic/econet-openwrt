@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 15:54:53 +0100
+Subject: [PATCH] wifi: mt76: mt7996: let the NPU fill the tx-done ring first
+
+The host fills the tx-done ring and hands it to the chip before the NPU
+puts its own buffers into it. The chip prefetches descriptors, so it can
+write the first reports into buffers of the host. The NPU then takes the
+length from the descriptor and the data from its own buffer, which holds a
+report from before the recovery. The NPU and the host release the tokens
+of that old report, and mt7996_mac_tx_free() warns when the count does not
+fit the length.
+
+The NPU also polls this ring during the reset. Do not mark its
+descriptors as done and do not fill it. Set the CPU index when the NPU
+set-up is complete.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ dma.c        | 8 +++++---
+ mt7996/npu.c | 9 ++++++---
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index 18c50c7..2c2b9ff 100644
+--- a/dma.c
++++ b/dma.c
+@@ -225,7 +225,8 @@ void mt76_dma_queue_reset(struct mt76_dev *dev, struct mt76_queue *q,
+ 		return;
+ 
+ 	if (!mt76_queue_is_wed_rro_ind(q) &&
+-	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q)) {
++	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q) &&
++	    !mt76_queue_is_npu_txfree(q)) {
+ 		int i;
+ 
+ 		/* clear descriptors */
+@@ -781,7 +782,7 @@ mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
+ 	int len = SKB_WITH_OVERHEAD(q->buf_size);
+ 	int frames = 0;
+ 
+-	if (!q->ndesc)
++	if (!q->ndesc || mt76_queue_is_npu_txfree(q))
+ 		return 0;
+ 
+ 	while (q->queued < q->ndesc - 1) {
+@@ -940,7 +941,8 @@ mt76_dma_rx_reset(struct mt76_dev *dev, enum mt76_rxq_id qid)
+ 		return;
+ 
+ 	if (!mt76_queue_is_wed_rro_ind(q) &&
+-	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q)) {
++	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q) &&
++	    !mt76_queue_is_npu_txfree(q)) {
+ 		int i;
+ 
+ 		for (i = 0; i < q->ndesc; i++)
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index e93e5d5..f258aae 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -552,9 +552,12 @@ int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ 		return err;
+ 
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+-		if (mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+-			mt76_dma_rx_fill(&dev->mt76, &dev->mt76.q_rx[i],
+-					 false);
++		struct mt76_queue *q = &dev->mt76.q_rx[i];
++
++		if (mt76_queue_is_npu_txfree(q))
++			Q_WRITE(q, cpu_idx, q->ndesc - 1);
++		else if (mt76_queue_is_wed_rro(q))
++			mt76_dma_rx_fill(&dev->mt76, q, false);
+ 	}
+ 
+ 	for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++)

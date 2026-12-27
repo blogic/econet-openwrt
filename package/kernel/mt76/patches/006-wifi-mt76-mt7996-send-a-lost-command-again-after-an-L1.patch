@@ -1,0 +1,275 @@
+From 4e638b4edfde6c9ad051c06de3d332256ca8fc62 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 16:50:40 +0100
+Subject: [PATCH] wifi: mt76: mt7996: send a lost command again after an L1 SER
+
+An L1 SER sets MT76_MCU_RESET. A command that comes in this state is
+refused, and mt7996_mcu_cmd_lost() then queues a full reset. The full
+reset ends the running L1 recovery. One beacon update from hostapd is
+enough, as it also sends the protection settings of the BSS. With NPU
+offload on the AN7581 the chip did not come back from the full reset.
+
+The command cannot wait for the end of the recovery: its caller holds
+the wiphy lock and mostly dev->mt76.mutex, and mt7996_mac_reset_work()
+needs both.
+
+Take the wiphy lock before the NPU is stopped, so that a call from
+mac80211 waits there and sends its commands after the recovery. Keep a
+command that is still refused or that lost its answer, and send it
+again, in order, once the MCU runs. Report success to the caller, as a
+full reset drops the kept commands and mac80211 then sets the state
+again.
+
+A command whose answer the caller reads returns the error and is not
+kept. A command that gets no answer outside of a recovery still queues
+a full reset.
+
+Fixes: 2844a9786fe5 ("wifi: mt76: mt7996: reset after an MCU reset lost a state command")
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ mcu.c           | 12 ++++++++---
+ mt76.h          |  3 ++-
+ mt7915/mcu.c    |  9 ++++++---
+ mt7996/init.c   |  1 +
+ mt7996/mac.c    |  4 +++-
+ mt7996/mcu.c    | 53 +++++++++++++++++++++++++++++++++++++++++++------
+ mt7996/mt7996.h |  2 ++
+ 7 files changed, 70 insertions(+), 14 deletions(-)
+
+diff --git a/mcu.c b/mcu.c
+index 4dc287e..5b318e6 100644
+--- a/mcu.c
++++ b/mcu.c
+@@ -75,7 +75,7 @@ int mt76_mcu_skb_send_and_get_msg(struct mt76_dev *dev, struct sk_buff *skb,
+ 				  struct sk_buff **ret_skb)
+ {
+ 	bool read = cmd >= 0 && (cmd & MT76_MCU_CMD_READ);
+-	unsigned int retry = 0;
++	unsigned int retry = 0, len = skb->len;
+ 	struct sk_buff *orig_skb = NULL;
+ 	unsigned long expires;
+ 	bool lost = false;
+@@ -102,6 +102,9 @@ int mt76_mcu_skb_send_and_get_msg(struct mt76_dev *dev, struct sk_buff *skb,
+ 		goto out;
+ 	}
+ 
++	if (!read && dev->mcu_ops->mcu_cmd_lost)
++		orig_skb = skb;
++
+ 	if (dev->mcu_ops->mcu_skb_prepare_msg) {
+ 		orig_skb = skb;
+ 		ret = dev->mcu_ops->mcu_skb_prepare_msg(dev, skb, cmd, &seq);
+@@ -146,8 +149,11 @@ retry:
+ 
+ out:
+ 	if (!read && (lost || ret == -ESHUTDOWN) &&
+-	    dev->mcu_ops->mcu_cmd_lost)
+-		dev->mcu_ops->mcu_cmd_lost(dev, cmd);
++	    dev->mcu_ops->mcu_cmd_lost) {
++		skb_pull(orig_skb, orig_skb->len - len);
++		ret = dev->mcu_ops->mcu_cmd_lost(dev, ret_skb ? NULL : orig_skb,
++						 cmd, wait_resp, ret);
++	}
+ 
+ 	dev_kfree_skb(orig_skb);
+ 	mutex_unlock(&dev->mcu.mutex);
+diff --git a/mt76.h b/mt76.h
+index 1a41445..f540075 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -301,7 +301,8 @@ struct mt76_mcu_ops {
+ 				int cmd, int *seq);
+ 	int (*mcu_parse_response)(struct mt76_dev *dev, int cmd,
+ 				  struct sk_buff *skb, int seq);
+-	void (*mcu_cmd_lost)(struct mt76_dev *dev, int cmd);
++	int (*mcu_cmd_lost)(struct mt76_dev *dev, struct sk_buff *skb, int cmd,
++			    bool wait_resp, int err);
+ 	u32 (*mcu_rr)(struct mt76_dev *dev, u32 offset);
+ 	void (*mcu_wr)(struct mt76_dev *dev, u32 offset, u32 val);
+ 	int (*mcu_wr_rp)(struct mt76_dev *dev, u32 base,
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 7f47fe2..a8617ea 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -154,18 +154,21 @@ mt7915_mcu_set_sta_ht_mcs(struct ieee80211_sta *sta, u8 *ht_mcs,
+ }
+ 
+ /* only the firmware load gives a known state again */
+-static void
+-mt7915_mcu_cmd_lost(struct mt76_dev *mdev, int cmd)
++static int
++mt7915_mcu_cmd_lost(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
++		    bool wait_resp, int err)
+ {
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 
+ 	if (cmd & (MT7915_MCU_CMD_BCN_TEMPLATE | MT7915_MCU_CMD_L1_TRIGGER))
+-		return;
++		return err;
+ 
+ 	spin_lock_bh(&dev->mt76.lock);
+ 	if (dev->recovery.hw_init_done && !dev->recovery.restart)
+ 		mt7915_mac_full_reset_queue(dev);
+ 	spin_unlock_bh(&dev->mt76.lock);
++
++	return err;
+ }
+ 
+ static int
+diff --git a/mt7996/init.c b/mt7996/init.c
+index 82ecf26..2da181f 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1846,6 +1846,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 	INIT_LIST_HEAD(&dev->twt_list);
+ 
+ 	init_waitqueue_head(&dev->reset_wait);
++	skb_queue_head_init(&dev->recovery.cmd_q);
+ 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
+ 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
+ 	INIT_WORK(&dev->reconf_work, mt7996_mcu_mld_reconf_work);
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 247bcf9..6b34e3a 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2818,6 +2818,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	int i, err, npu_err;
+ 
+ 	dev->recovery.hw_full_reset = true;
++	skb_queue_purge(&dev->recovery.cmd_q);
+ 
+ 	set_bit(MT76_RESTART, &dev->mphy.state);
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+@@ -3023,6 +3024,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		 wiphy_name(hw->wiphy));
+ 
+ 	mt7996_wed_stop(dev);
++	wiphy_lock(hw->wiphy);
+ 	npu_err = mt7996_npu_hw_stop(dev);
+ 	ieee80211_stop_queues(mt76_hw(dev));
+ 
+@@ -3030,7 +3032,6 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	wake_up(&dev->mt76.mcu.wait);
+ 
+-	wiphy_lock(hw->wiphy);
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	cancel_work_sync(&dev->wed_rro.work);
+@@ -3102,6 +3103,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 
+ 	mt7996_mac_reset_napi_enable(dev);
+ 
++	mt7996_mcu_cmd_resend(dev);
+ 	mt76_put_kept_links(&dev->mt76);
+ 
+ 	ieee80211_iterate_active_interfaces_atomic(hw,
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 7002740..b5acb40 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -243,19 +243,59 @@ mt7996_mcu_set_sta_ht_mcs(struct ieee80211_link_sta *link_sta,
+ 		ht_mcs[nss] = link_sta->ht_cap.mcs.rx_mask[nss] & mask[nss];
+ }
+ 
+-/* only the firmware load gives a known state again */
+-static void
+-mt7996_mcu_cmd_lost(struct mt76_dev *mdev, int cmd)
++struct mt7996_mcu_cmd_cb {
++	int cmd;
++	bool wait_resp;
++};
++
++static int
++mt7996_mcu_cmd_lost(struct mt76_dev *mdev, struct sk_buff *skb, int cmd,
++		    bool wait_resp, int err)
+ {
+ 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
++	struct mt7996_mcu_cmd_cb *cb;
+ 
+ 	if (cmd & (MT7996_MCU_CMD_BCN_TEMPLATE | MT7996_MCU_CMD_L1_TRIGGER))
+-		return;
++		return err;
+ 
+ 	spin_lock_bh(&dev->mt76.lock);
+-	if (dev->recovery.hw_init_done && !dev->recovery.restart)
++	if (!dev->recovery.hw_init_done || dev->recovery.restart ||
++	    dev->recovery.dead)
++		goto out;
++
++	if (skb && !(cmd & MT7996_MCU_CMD_STA_REC_EEXIST)) {
++		cb = (struct mt7996_mcu_cmd_cb *)skb->cb;
++		cb->cmd = cmd;
++		cb->wait_resp = wait_resp;
++		skb_queue_tail(&dev->recovery.cmd_q, skb_get(skb));
++		err = 0;
++	} else if (err != -ESHUTDOWN) {
+ 		mt7996_mac_full_reset_queue(dev);
++	}
++out:
+ 	spin_unlock_bh(&dev->mt76.lock);
++
++	return err;
++}
++
++void mt7996_mcu_cmd_resend(struct mt7996_dev *dev)
++{
++	struct mt7996_mcu_cmd_cb cb;
++	struct sk_buff_head list;
++	struct sk_buff *skb;
++
++	__skb_queue_head_init(&list);
++
++	mutex_lock(&dev->mt76.mcu.mutex);
++	spin_lock_bh(&dev->recovery.cmd_q.lock);
++	skb_queue_splice_init(&dev->recovery.cmd_q, &list);
++	spin_unlock_bh(&dev->recovery.cmd_q.lock);
++	mutex_unlock(&dev->mt76.mcu.mutex);
++
++	while ((skb = __skb_dequeue(&list))) {
++		cb = *(struct mt7996_mcu_cmd_cb *)skb->cb;
++		mt76_mcu_skb_send_msg(&dev->mt76, skb, cb.cmd, cb.wait_resp);
++	}
+ }
+ 
+ static int
+@@ -5256,7 +5296,7 @@ int mt7996_mcu_sta_bf_release(struct mt7996_dev *dev,
+ 		return 0;
+ 
+ 	/* a release after the record is freed can hit the profile that
+-	 * another station took, so a lost release is not sent again
++	 * another station took, so a failed release is not sent again
+ 	 */
+ 	msta_link->bf_active = false;
+ 
+@@ -8510,6 +8550,7 @@ void mt7996_mcu_exit(struct mt7996_dev *dev)
+ 			MT_TOP_LPCR_HOST_FW_OWN);
+ out:
+ 	skb_queue_purge(&dev->mt76.mcu.res_q);
++	skb_queue_purge(&dev->recovery.cmd_q);
+ }
+ 
+ int mt7996_mcu_set_hdr_trans(struct mt7996_dev *dev, bool hdr_trans)
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 427fbce..354f530 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -713,6 +713,7 @@ struct mt7996_dev {
+ 		bool hw_init_done;
+ 		bool restart;
+ 		bool dead;
++		struct sk_buff_head cmd_q;
+ 	} recovery;
+ 
+ 	struct {
+@@ -1185,6 +1186,7 @@ int mt7996_mcu_fw_debug_set(struct mt7996_dev *dev, u8 type, bool load);
+ int mt7996_mcu_trigger_assert(struct mt7996_dev *dev);
+ void mt7996_mcu_rx_event(struct mt7996_dev *dev, struct sk_buff *skb);
+ void mt7996_mcu_exit(struct mt7996_dev *dev);
++void mt7996_mcu_cmd_resend(struct mt7996_dev *dev);
+ int mt7996_mcu_get_all_sta_info(struct mt7996_phy *phy, u16 tag);
+ int mt7996_mcu_get_per_sta_rssi(struct mt7996_dev *dev, u16 *sta_list,
+ 				u16 sta_num);
+-- 
+2.34.1
+

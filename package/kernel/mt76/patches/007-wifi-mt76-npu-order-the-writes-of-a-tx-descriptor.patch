@@ -1,0 +1,36 @@
+From 25136e014f491a6f4ef1ce0fecd44f68546b8e4e Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 19:26:07 +0100
+Subject: [PATCH] wifi: mt76: npu: order the writes of a tx descriptor
+
+The NPU does not wait for the cpu index of the tx ring. It polls the
+DONE bit in the control word of the next descriptor and copies the TXD
+and the TXP as soon as the bit is set. mt76_npu_dma_add_buf() writes the
+TXD, the buffer address and the control word with no barrier between
+them, and the barrier in mt76_dma_kick_queue() comes too late. The NPU
+can then take the TXD of the frame that used the slot before.
+
+Add a dma_wmb() before the control word.
+
+Found by code review. No wrong descriptor was observed.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ npu.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/npu.c b/npu.c
+index f27d0ff..c967806 100644
+--- a/npu.c
++++ b/npu.c
+@@ -247,6 +247,7 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+ 	/* TODO: Take into account unlinear skbs */
+ 	memcpy(desc[q->head].txwi, txwi_ptr, txwi_len);
+ 	desc[q->head].addr = buf->addr;
++	dma_wmb();
+ 	desc[q->head].ctrl = FIELD_PREP(NPU_TX_DMA_DESC_VEND_LEN_MASK, txwi_len) |
+ 			     FIELD_PREP(NPU_TX_DMA_DESC_LEN_MASK, skb->len) |
+ 			     NPU_TX_DMA_DESC_DONE_MASK;
+-- 
+2.34.1
+

@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 14:50:14 +0100
+Subject: [PATCH 3/3] wifi: mt76: mt7996: restart the NPU in every recovery
+
+The L1 recovery ignores the errors of the NPU stop and set-up and reports
+success with a dead receive path. The full reset neither stops the NPU nor
+sets it up again.
+
+Take the full reset path when the NPU fails in an L1 recovery. Stop the
+NPU before the full reset, program the RRO block again and set the NPU up
+after the firmware load. Report an NPU that still fails. Leave the NAPI
+instances of the NPU rings alone in both paths.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ mt7996/mac.c | 54 ++++++++++++++++++++++++++--------------------------
+ 1 file changed, 27 insertions(+), 27 deletions(-)
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 0a012d5..255a530 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2488,6 +2488,17 @@ mt7996_wed_stop(struct mt7996_dev *dev)
+ 		mtk_wed_device_stop(&dev->mt76.mmio.wed);
+ }
+ 
++static bool
++mt7996_mac_reset_napi_skip(struct mt7996_dev *dev, struct mt76_queue *q)
++{
++	if (mt76_queue_is_npu_txfree(q))
++		return true;
++
++	return mt76_queue_is_wed_rro(q) &&
++	       (mtk_wed_device_active(&dev->mt76.mmio.wed) ||
++		mt76_npu_device_active(&dev->mt76));
++}
++
+ static int
+ mt7996_mac_restart(struct mt7996_dev *dev)
+ {
+@@ -2520,8 +2531,7 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 	/* disable all tx/rx napi */
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(mdev, i) {
+-		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
++		if (mt7996_mac_reset_napi_skip(dev, &mdev->q_rx[i]))
+ 			continue;
+ 
+ 		if (mdev->q_rx[i].ndesc)
+@@ -2536,8 +2546,7 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 	mt7996_dma_reset(dev, true);
+ 
+ 	mt76_for_each_q_rx(mdev, i) {
+-		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-		    mt76_queue_is_wed_rro(&mdev->q_rx[i]))
++		if (mt7996_mac_reset_napi_skip(dev, &mdev->q_rx[i]))
+ 			continue;
+ 
+ 		if (mdev->q_rx[i].ndesc) {
+@@ -2586,6 +2595,9 @@ mt7996_mac_restart(struct mt7996_dev *dev)
+ 		mt7996_irq_disable(dev, 0);
+ 	}
+ 
++	if (mt76_npu_device_active(&dev->mt76))
++		mt7996_rro_hw_init(dev);
++
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed_hif2)) {
+ 		mt76_wr(dev, MT_INT_PCIE1_MASK_CSR,
+ 			MT_INT_TX_RX_DONE_EXT);
+@@ -2790,7 +2802,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	struct mt7996_twt_flow *flow, *tmp;
+ 	struct mt7996_phy *phy;
+ 	LIST_HEAD(list);
+-	int i;
++	int i, npu_err;
+ 
+ 	dev->recovery.hw_full_reset = true;
+ 
+@@ -2809,6 +2821,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 		mt76_abort_roc(phy->mt76);
+ 	wiphy_unlock(hw->wiphy);
+ 
++	npu_err = mt7996_npu_hw_stop(dev);
++
+ 	mutex_lock(&dev->mt76.mutex);
+ 	mt76_put_kept_links(&dev->mt76);
+ 	for (i = 0; i < 10; i++) {
+@@ -2818,6 +2832,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 
+ 	if (i == 10)
+ 		dev_err(dev->mt76.dev, "chip full reset failed\n");
++	else if (npu_err || __mt7996_npu_hw_init(dev))
++		dev_err(dev->mt76.dev, "NPU restart failed\n");
+ 
+ 	if (dev->rdd2_phy)
+ 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
+@@ -2901,15 +2917,7 @@ mt7996_mac_reset_napi_enable(struct mt7996_dev *dev)
+ 	int i;
+ 
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+-		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-		    mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+-			continue;
+-
+-		if (mt76_npu_device_active(&dev->mt76) &&
+-		    mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+-			continue;
+-
+-		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
++		if (mt7996_mac_reset_napi_skip(dev, &dev->mt76.q_rx[i]))
+ 			continue;
+ 
+ 		napi_enable(&dev->mt76.napi[i]);
+@@ -2931,7 +2939,6 @@ mt7996_mac_reset_napi_enable(struct mt7996_dev *dev)
+ static void
+ mt7996_mac_reset_l1_abort(struct mt7996_dev *dev)
+ {
+-	__mt7996_npu_hw_init(dev);
+ 	mt7996_mac_reset_napi_enable(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	wiphy_unlock(mt76_hw(dev)->wiphy);
+@@ -2959,7 +2966,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	struct ieee80211_hw *hw;
+ 	struct mt7996_dev *dev;
+ 	struct mt7996_phy *phy;
+-	int i;
++	int i, npu_err;
+ 
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+ 	hw = mt76_hw(dev);
+@@ -2996,7 +3003,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 		 wiphy_name(hw->wiphy));
+ 
+ 	mt7996_wed_stop(dev);
+-	mt7996_npu_hw_stop(dev);
++	npu_err = mt7996_npu_hw_stop(dev);
+ 	ieee80211_stop_queues(mt76_hw(dev));
+ 
+ 	set_bit(MT76_RESET, &dev->mphy.state);
+@@ -3017,15 +3024,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i) {
+-		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+-		    mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+-			continue;
+-
+-		if (mt76_npu_device_active(&dev->mt76) &&
+-		    mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+-			continue;
+-
+-		if (mt76_queue_is_npu_txfree(&dev->mt76.q_rx[i]))
++		if (mt7996_mac_reset_napi_skip(dev, &dev->mt76.q_rx[i]))
+ 			continue;
+ 
+ 		napi_disable(&dev->mt76.napi[i]);
+@@ -3074,7 +3073,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 				     MT_INT_TX_RX_DONE_EXT);
+ 	}
+ 
+-	__mt7996_npu_hw_init(dev);
++	if (npu_err || __mt7996_npu_hw_init(dev))
++		goto abort;
+ 
+ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	mt7996_for_each_phy(dev, phy)

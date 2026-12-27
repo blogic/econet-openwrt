@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 14:50:00 +0100
+Subject: [PATCH 2/3] wifi: mt76: mt7996: fill the NPU rings again after a
+ recovery
+
+The recovery sets the CPU index of all rx rings to 0, but does not fill
+the rings that the NPU owns. The NPU firmware moves the index only after
+it handled frames, so the chip never gets a free descriptor, and the
+receive path and the tx-done path stay stopped until a reboot.
+
+Fill the tx-done ring in the DMA reset and the RRO rings at the end of
+the NPU set-up, in the order of the first start.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ dma.c        | 4 +---
+ mt7996/npu.c | 7 +++++++
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index f5203f3..18c50c7 100644
+--- a/dma.c
++++ b/dma.c
+@@ -826,6 +826,7 @@ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
+ 
+ 	return frames;
+ }
++EXPORT_SYMBOL_GPL(mt76_dma_rx_fill);
+ 
+ static int
+ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
+@@ -962,9 +963,6 @@ mt76_dma_rx_reset(struct mt76_dev *dev, enum mt76_rxq_id qid)
+ 	    mt76_queue_is_wed_rro(q))
+ 		return;
+ 
+-	if (mt76_queue_is_npu_txfree(q))
+-		return;
+-
+ 	mt76_dma_sync_idx(dev, q);
+ 	if (mt76_queue_is_npu(q))
+ 		mt76_npu_fill_rx_queue(dev, q);
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 3fb9f39..e93e5d5 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -7,6 +7,7 @@
+ #include <linux/soc/airoha/airoha_offload.h>
+ 
+ #include "mt7996.h"
++#include "../dma.h"
+ 
+ static int mt7992_npu_txrx_offload_init(struct mt7996_dev *dev,
+ 					struct airoha_npu *npu)
+@@ -550,6 +551,12 @@ int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ 	if (err)
+ 		return err;
+ 
++	mt76_for_each_q_rx(&dev->mt76, i) {
++		if (mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
++			mt76_dma_rx_fill(&dev->mt76, &dev->mt76.q_rx[i],
++					 false);
++	}
++
+ 	for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++)
+ 		airoha_npu_wlan_enable_irq(npu, i - MT_RXQ_NPU0);
+ 

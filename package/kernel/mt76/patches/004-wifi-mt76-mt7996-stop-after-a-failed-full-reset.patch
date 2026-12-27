@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sun, 27 Dec 2026 15:18:01 +0100
+Subject: [PATCH] wifi: mt76: mt7996: stop after a failed full reset
+
+When all attempts of a full reset fail, the next command runs into its
+timeout and queues another full reset. The driver repeats this until a
+reboot. Each round holds the mt76 mutex for about 40 seconds, and the
+mac80211 restart work waits for it under RTNL.
+
+Mark the chip as dead after a failed full reset. Commands then fail at
+once, no further reset starts, and mac80211 closes the interfaces. Try
+three times instead of ten, and end the attempts early when the chip
+does not answer on PCIe.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ mt7996/mac.c    | 32 ++++++++++++++++++++++++++------
+ mt7996/mt7996.h |  1 +
+ 2 files changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 255a530..247bcf9 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2795,6 +2795,19 @@ mt7996_mac_reset_vif_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+ 	eth_zero_addr(priv->deflink.bmc_bssid);
+ }
+ 
++static void
++mt7996_mac_set_dead(struct mt7996_dev *dev)
++{
++	spin_lock_bh(&dev->mt76.lock);
++	dev->recovery.dead = true;
++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++	wake_up(&dev->mt76.mcu.wait);
++	spin_unlock_bh(&dev->mt76.lock);
++
++	dev_err(dev->mt76.dev,
++		"chip full reset failed, WiFi stays down until a reboot\n");
++}
++
+ static void
+ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ {
+@@ -2802,7 +2815,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	struct mt7996_twt_flow *flow, *tmp;
+ 	struct mt7996_phy *phy;
+ 	LIST_HEAD(list);
+-	int i, npu_err;
++	int i, err, npu_err;
+ 
+ 	dev->recovery.hw_full_reset = true;
+ 
+@@ -2825,13 +2838,14 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	mt76_put_kept_links(&dev->mt76);
+-	for (i = 0; i < 10; i++) {
+-		if (!mt7996_mac_restart(dev))
++	for (i = 0; i < 3; i++) {
++		err = mt7996_mac_restart(dev);
++		if (!err || PCI_POSSIBLE_ERROR(mt76_rr(dev, MT_TOP_MISC)))
+ 			break;
+ 	}
+ 
+-	if (i == 10)
+-		dev_err(dev->mt76.dev, "chip full reset failed\n");
++	if (err)
++		mt7996_mac_set_dead(dev);
+ 	else if (npu_err || __mt7996_npu_hw_init(dev))
+ 		dev_err(dev->mt76.dev, "NPU restart failed\n");
+ 
+@@ -2953,6 +2967,9 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+ {
+ 	lockdep_assert_held(&dev->mt76.lock);
+ 
++	if (dev->recovery.dead)
++		return;
++
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	dev->recovery.restart = true;
+ 	wake_up(&dev->mt76.mcu.wait);
+@@ -2971,6 +2988,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+ 	hw = mt76_hw(dev);
+ 
++	if (dev->recovery.dead)
++		return;
++
+ 	/* chip full reset */
+ 	if (dev->recovery.restart) {
+ 		/* disable WA/WM WDT */
+@@ -3187,7 +3207,7 @@ void mt7996_reset(struct mt7996_dev *dev)
+ 	if (!dev->recovery.hw_init_done)
+ 		goto out;
+ 
+-	if (dev->recovery.hw_full_reset)
++	if (dev->recovery.hw_full_reset || dev->recovery.dead)
+ 		goto out;
+ 
+ 	/* wm/wa exception: do full recovery */
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index b89d94a..427fbce 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -712,6 +712,7 @@ struct mt7996_dev {
+ 		bool hw_full_reset;
+ 		bool hw_init_done;
+ 		bool restart;
++		bool dead;
+ 	} recovery;
+ 
+ 	struct {
