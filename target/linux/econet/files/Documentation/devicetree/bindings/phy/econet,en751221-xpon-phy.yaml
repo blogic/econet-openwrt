@@ -39,6 +39,12 @@ properties:
       The transmitter disable line of the optical front end, active when
       the transmitter is off.
 
+  vcc-disable-gpios:
+    maxItems: 1
+    description:
+      The line that switches off the supply of the transmitter of the optical
+      front end, active when the supply is off.
+
   econet,optics:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:

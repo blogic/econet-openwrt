@@ -169,6 +169,7 @@ struct en751221_xpon_phy {
 	struct regmap *scu;
 	struct reset_control *rst;
 	struct gpio_desc *tx_disable;
+	struct gpio_desc *vcc_disable;
 	struct pon_optics *optics;
 	struct pon_pcs pcs;
 	struct delayed_work poll;
@@ -276,6 +277,11 @@ static void en751221_xpon_tx_apply(struct en751221_xpon_phy *phy)
 static void en751221_xpon_tx_park(struct en751221_xpon_phy *phy)
 {
 	gpiod_set_value_cansleep(phy->tx_disable, 1);
+}
+
+static void en751221_xpon_tx_supply_set(struct en751221_xpon_phy *phy, bool on)
+{
+	gpiod_set_value_cansleep(phy->vcc_disable, !on);
 }
 
 /*
@@ -550,14 +556,15 @@ static int en751221_xpon_start(struct en751221_xpon_phy *phy)
 	int ret;
 
 	en751221_xpon_tx_park(phy);
+	en751221_xpon_tx_supply_set(phy, !phy->rx_only);
 
 	ret = en751221_xpon_hw_init(phy);
 	if (ret)
-		return ret;
+		goto err_supply_off;
 
 	ret = en751221_xpon_tx_timing_calibrate(phy);
 	if (ret)
-		return ret;
+		goto err_supply_off;
 
 	en751221_xpon_burst_state_set(phy, EN751221_XPON_BURST_OFF);
 	en751221_xpon_bit_delay_set(phy, 0);
@@ -572,12 +579,18 @@ static int en751221_xpon_start(struct en751221_xpon_phy *phy)
 	en751221_xpon_tx_apply(phy);
 
 	return 0;
+
+err_supply_off:
+	en751221_xpon_tx_supply_set(phy, false);
+
+	return ret;
 }
 
 static void en751221_xpon_stop(struct en751221_xpon_phy *phy)
 {
 	WRITE_ONCE(phy->powered, false);
 	en751221_xpon_tx_park(phy);
+	en751221_xpon_tx_supply_set(phy, false);
 	en751221_xpon_rmw(phy, EN751221_XPON_FW_READY,
 			  EN751221_XPON_FW_READY_SET, 0);
 	en751221_xpon_write(phy, EN751221_XPON_INT_ENABLE, 0);
@@ -1063,6 +1076,12 @@ static int en751221_xpon_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(phy->tx_disable),
 				     "no tx-disable gpio\n");
 
+	phy->vcc_disable = devm_gpiod_get_optional(dev, "vcc-disable",
+						   GPIOD_OUT_HIGH);
+	if (IS_ERR(phy->vcc_disable))
+		return dev_err_probe(dev, PTR_ERR(phy->vcc_disable),
+				     "cannot get the vcc-disable gpio\n");
+
 	ret = en751221_xpon_optics_get(phy);
 	if (ret)
 		return dev_err_probe(dev, ret, "no working laser driver\n");
@@ -1097,6 +1116,7 @@ static void en751221_xpon_remove(struct platform_device *pdev)
 	mutex_lock(&phy->lock);
 	WRITE_ONCE(phy->powered, false);
 	en751221_xpon_tx_park(phy);
+	en751221_xpon_tx_supply_set(phy, false);
 	phy->mode_set = false;
 	mutex_unlock(&phy->lock);
 
