@@ -43,7 +43,9 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
       Phandle to the laser driver of the optical front end. The PHY rearms
-      its transmitter after each release of the transmitter disable line.
+      its transmitter after each release of the transmitter disable line. If
+      the laser driver has to measure its burst timing, the PHY sends the
+      test pattern for it, with the transmitter disabled.
 
   econet,tx-sd-inverted:
     type: boolean

@@ -37,6 +37,9 @@
 #define EN751221_SCU_PHY_CTRL1			0x92c
 #define EN751221_SCU_PHY_CTRL1_DISABLE		BIT(2)
 
+#define EN751221_XPON_PHYSET1			0x100
+#define EN751221_XPON_PHYSET1_TX_LOCK_REF	BIT(24)
+
 #define EN751221_XPON_FW_READY			0x104
 #define EN751221_XPON_FW_READY_SET		BIT(0)
 
@@ -115,6 +118,12 @@
 #define EN751221_XPON_TX_COUNTER_CTRL		0x424
 #define EN751221_XPON_TX_COUNTER_CLEAR		BIT(2)
 
+#define EN751221_XPON_BIST_PATTERN		0x4a0
+#define EN751221_XPON_BIST_PATTERN_IDLE		0
+#define EN751221_XPON_BIST_PATTERN_PRBS23	6
+#define EN751221_XPON_BIST_TX_EN		0x4a4
+#define EN751221_XPON_BIST_TX_EN_SET		BIT(0)
+
 #define EN751221_XPON_TRANS_STATUS		0x5e0
 #define EN751221_XPON_TRANS_STATUS_LOS		BIT(0)
 
@@ -175,6 +184,7 @@ struct en751221_xpon_phy {
 	bool mode_set;
 	bool powered;
 	bool rx_only;
+	bool tx_timed;
 	bool tx_on;
 };
 
@@ -266,6 +276,48 @@ static void en751221_xpon_tx_apply(struct en751221_xpon_phy *phy)
 static void en751221_xpon_tx_park(struct en751221_xpon_phy *phy)
 {
 	gpiod_set_value_cansleep(phy->tx_disable, 1);
+}
+
+/*
+ * The laser driver measures its burst timing on a PRBS23 pattern, with the
+ * transmit clock locked to the reference. The transmitter is parked, so the
+ * pattern does not reach the fibre. The result does not depend on the state
+ * of the PHY, one measurement is enough.
+ */
+static int en751221_xpon_tx_timing_calibrate(struct en751221_xpon_phy *phy)
+{
+	struct pon_optics *optics = phy->optics;
+	int ret;
+
+	if (phy->tx_timed || phy->rx_only || !optics ||
+	    !optics->ops->tx_timing_calibrate)
+		return 0;
+
+	en751221_xpon_rmw(phy, EN751221_XPON_PHYSET1,
+			  EN751221_XPON_PHYSET1_TX_LOCK_REF,
+			  EN751221_XPON_PHYSET1_TX_LOCK_REF);
+	en751221_xpon_write(phy, EN751221_XPON_BIST_PATTERN,
+			    EN751221_XPON_BIST_PATTERN_PRBS23);
+	en751221_xpon_write(phy, EN751221_XPON_BIST_TX_EN,
+			    EN751221_XPON_BIST_TX_EN_SET);
+
+	ret = optics->ops->tx_timing_calibrate(optics);
+
+	en751221_xpon_write(phy, EN751221_XPON_BIST_TX_EN, 0);
+	en751221_xpon_write(phy, EN751221_XPON_BIST_PATTERN,
+			    EN751221_XPON_BIST_PATTERN_IDLE);
+	en751221_xpon_rmw(phy, EN751221_XPON_PHYSET1,
+			  EN751221_XPON_PHYSET1_TX_LOCK_REF, 0);
+
+	if (ret) {
+		dev_err(phy->dev, "cannot calibrate the burst timing: %d\n",
+			ret);
+		return ret;
+	}
+
+	phy->tx_timed = true;
+
+	return 0;
 }
 
 static u32 en751221_xpon_bip_take(struct en751221_xpon_phy *phy)
@@ -500,6 +552,10 @@ static int en751221_xpon_start(struct en751221_xpon_phy *phy)
 	en751221_xpon_tx_park(phy);
 
 	ret = en751221_xpon_hw_init(phy);
+	if (ret)
+		return ret;
+
+	ret = en751221_xpon_tx_timing_calibrate(phy);
 	if (ret)
 		return ret;
 

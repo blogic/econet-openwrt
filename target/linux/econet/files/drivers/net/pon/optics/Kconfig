@@ -3,6 +3,23 @@
 # Optical module drivers
 #
 
+config PON_OPTICS_EN7570
+	tristate "EcoNet EN7570 laser driver"
+	depends on I2C
+	depends on OF
+	depends on NVMEM
+	depends on HWMON || HWMON=n
+	select REGMAP_I2C
+	help
+	  Driver for the EcoNet EN7570 laser driver and limiting amplifier,
+	  the predecessor of the EN7571. It restores the calibration that
+	  manufacturing left in board flash, measures the burst timing and
+	  starts the laser control loop. It reports the temperature, the
+	  supply, the bias current and the optical power through hwmon.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called en7570.
+
 config PON_OPTICS_EN7571
 	tristate "EcoNet EN7571 laser driver"
 	depends on I2C
