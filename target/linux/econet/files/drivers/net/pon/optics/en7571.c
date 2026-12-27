@@ -17,7 +17,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
-#include <linux/pon/en7571.h>
+#include <linux/pon/optics.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -372,6 +372,7 @@ struct en7571_step {
 };
 
 struct en7571 {
+	struct pon_optics optics;
 	struct device *dev;
 	struct regmap *map;
 	struct mutex lock;
@@ -465,6 +466,11 @@ static const u32 en7571_rssi_gain_factor[EN7571_RSSI_GAIN_MAX + 1] = {
 static const s32 en7571_apd_mv_default[EN7571_APD_POINTS] = {
 	30000, 36000, 42000, 45600,
 };
+
+static struct en7571 *en7571_from_optics(struct pon_optics *optics)
+{
+	return container_of(optics, struct en7571, optics);
+}
 
 static u32 en7571_cal(const struct en7571 *priv, unsigned int offset)
 {
@@ -1796,40 +1802,19 @@ static int en7571_chip_init(struct en7571 *priv, u8 delay)
 	return en7571_los_init(priv);
 }
 
-/**
- * en7571_tx_supported() - tell whether an EN7571 can drive its laser
- * @dev: the I2C device of the chip, with its driver bound
- *
- * Return: true if the driver started the laser control loop, false if the
- * transmitter disable line of the board must stay active.
- */
-bool en7571_tx_supported(struct device *dev)
+static bool en7571_tx_supported(struct pon_optics *optics)
 {
-	struct en7571 *priv = dev_get_drvdata(dev);
-
-	return priv->mode == EN7571_MODE_FULL;
+	return en7571_from_optics(optics)->mode == EN7571_MODE_FULL;
 }
-EXPORT_SYMBOL_GPL(en7571_tx_supported);
 
-/**
- * en7571_tx_rearm() - rearm the transmitter of an EN7571
- * @dev: the I2C device of the chip
- *
+/*
  * The chip latches its safe circuit and its rogue ONU detector while the
  * transmitter disable line of the board is active. The latches keep the
- * laser off after the line is released. Call this function after each
- * release of the line.
- *
- * Return: 0 on success, -ENODEV if no driver is bound to @dev, -EOPNOTSUPP
- * if the driver did not start the laser control loop, or the error of the
- * I2C transfer.
+ * laser off after the line is released.
  */
-int en7571_tx_rearm(struct device *dev)
+static int en7571_tx_rearm(struct pon_optics *optics)
 {
-	struct en7571 *priv = dev_get_drvdata(dev);
-
-	if (!priv)
-		return -ENODEV;
+	struct en7571 *priv = en7571_from_optics(optics);
 
 	if (priv->mode != EN7571_MODE_FULL)
 		return -EOPNOTSUPP;
@@ -1837,7 +1822,11 @@ int en7571_tx_rearm(struct device *dev)
 	return en7571_steps_run(priv, en7571_rearm_steps,
 				ARRAY_SIZE(en7571_rearm_steps));
 }
-EXPORT_SYMBOL_GPL(en7571_tx_rearm);
+
+static const struct pon_optics_ops en7571_optics_ops = {
+	.tx_supported = en7571_tx_supported,
+	.tx_rearm = en7571_tx_rearm,
+};
 
 #if IS_ENABLED(CONFIG_HWMON)
 
@@ -2032,6 +2021,7 @@ static int en7571_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	priv->dev = dev;
+	priv->optics.ops = &en7571_optics_ops;
 
 	ret = devm_mutex_init(dev, &priv->lock);
 	if (ret)
@@ -2065,7 +2055,7 @@ static int en7571_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	i2c_set_clientdata(client, priv);
+	i2c_set_clientdata(client, &priv->optics);
 
 	return 0;
 }

@@ -9,7 +9,6 @@ config PHY_ECONET_EN751221_XPON
 	depends on OF
 	depends on PON
 	depends on I2C || !I2C
-	depends on PON_OPTICS_EN7571 || !PON_OPTICS_EN7571
 	select GENERIC_PHY
 	select MFD_SYSCON
 	help

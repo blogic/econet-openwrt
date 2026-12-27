@@ -20,7 +20,7 @@
 #include <linux/mutex.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
-#include <linux/pon/en7571.h>
+#include <linux/pon/optics.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
@@ -160,7 +160,7 @@ struct en751221_xpon_phy {
 	struct regmap *scu;
 	struct reset_control *rst;
 	struct gpio_desc *tx_disable;
-	struct device *optics;
+	struct pon_optics *optics;
 	struct pon_pcs pcs;
 	struct delayed_work poll;
 	struct mutex lock;
@@ -257,7 +257,7 @@ static void en751221_xpon_tx_apply(struct en751221_xpon_phy *phy)
 	if (!on || !phy->optics)
 		return;
 
-	ret = en7571_tx_rearm(phy->optics);
+	ret = phy->optics->ops->tx_rearm(phy->optics);
 	if (ret)
 		dev_warn_ratelimited(phy->dev,
 				     "cannot rearm the transmitter: %d\n", ret);
@@ -930,7 +930,7 @@ static int en751221_xpon_optics_get(struct en751221_xpon_phy *phy)
 	client = of_find_i2c_device_by_node(np);
 	of_node_put(np);
 	if (!client)
-		return driver_deferred_probe_check_state(dev);
+		return -EPROBE_DEFER;
 
 	ret = devm_add_action_or_reset(dev, en751221_xpon_optics_put,
 				       &client->dev);
@@ -941,10 +941,10 @@ static int en751221_xpon_optics_get(struct en751221_xpon_phy *phy)
 		return -EINVAL;
 
 	if (!i2c_get_clientdata(client))
-		return driver_deferred_probe_check_state(dev);
+		return -EPROBE_DEFER;
 
-	phy->optics = &client->dev;
-	phy->rx_only = !en7571_tx_supported(phy->optics);
+	phy->optics = i2c_get_clientdata(client);
+	phy->rx_only = !phy->optics->ops->tx_supported(phy->optics);
 	if (phy->rx_only)
 		dev_warn(dev, "the transmitter stays off, the laser driver cannot start it\n");
 
