@@ -18,7 +18,7 @@
 #include "econet_eth.h"
 #include "econet_ppe.h"
 
-#define ECONET_RESET_DELAY_MS		20
+#define ECONET_RESET_DELAY_MS		100
 
 #define ECONET_GSW_CPU_PORT		6
 #define ECONET_GSW_GDM_PORT		5
